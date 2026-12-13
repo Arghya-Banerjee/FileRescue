@@ -2,7 +2,7 @@
 
 # FileRescue
 
-![Alt text](public\Github_Banner.png)
+![Alt text](https://github.com/Arghya-Banerjee/FileRescue/blob/7792b449e2ae83477492e7e78add21c9f7eee8f6/public/Github_Banner.png)
 
 ### Free, Open-Source Windows NTFS File Recovery — Built in Rust
 
