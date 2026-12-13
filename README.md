@@ -2,6 +2,8 @@
 
 # FileRescue
 
+![Alt text](public\Github_Banner.png)
+
 ### Free, Open-Source Windows NTFS File Recovery — Built in Rust
 
 [![Rust](https://img.shields.io/badge/Rust-2021_Edition-DEA584?style=for-the-badge&logo=rust&logoColor=white)](https://www.rust-lang.org/)

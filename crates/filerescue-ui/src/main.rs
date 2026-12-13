@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
+use std::time::Instant;
 
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
 use filerescue_core::{
@@ -129,6 +130,8 @@ struct FileRescueApp {
     // Recovery state
     recovering: bool,
     recovery_progress: Option<RecoveryProgress>,
+    recovery_started_at: Option<Instant>,
+    recovery_total_bytes: u64,
     last_summary: Option<RecoverySummary>,
 
     // Status / errors
@@ -161,6 +164,8 @@ impl FileRescueApp {
             filters_dirty: true,
             recovering: false,
             recovery_progress: None,
+            recovery_started_at: None,
+            recovery_total_bytes: 0,
             last_summary: None,
             status_banner: None,
             show_same_drive_warning_dialog: false,
@@ -305,6 +310,8 @@ impl FileRescueApp {
 
         self.recovering = true;
         self.recovery_progress = None;
+        self.recovery_started_at = Some(Instant::now());
+        self.recovery_total_bytes = selected_items.iter().map(|it| it.size_bytes).sum();
         self.last_summary = None;
         self.status_banner = None;
 
@@ -376,6 +383,7 @@ impl FileRescueApp {
                 }
                 WorkerEvent::RecoveryFinished(summary) => {
                     self.recovering = false;
+                    self.recovery_started_at = None;
                     finished = true;
                     let msg = format!(
                         "Recovered {} file(s) and {} folder(s) ({}){}",
@@ -394,6 +402,7 @@ impl FileRescueApp {
                 }
                 WorkerEvent::RecoveryFailed(msg) => {
                     self.recovering = false;
+                    self.recovery_started_at = None;
                     finished = true;
                     self.status_banner = Some((true, msg));
                 }
@@ -455,21 +464,19 @@ impl eframe::App for FileRescueApp {
 
         paint_acrylic_backdrop(ctx, &p, pulse);
 
-        // Top Acrylic Header Bar
+        // Top Acrylic Header Bar (borderless translucent)
         egui::TopBottomPanel::top("top_header")
+            .show_separator_line(false)
             .frame(
                 egui::Frame::new()
                     .fill(p.glass_bar)
-                    .stroke(Stroke::new(1.0_f32, p.border_glass))
-                    .inner_margin(Margin::symmetric(18, 12)),
+                    .inner_margin(Margin::symmetric(20, 12)),
             )
             .exact_height(64.0)
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
-                    // Brand badge
                     egui::Frame::new()
                         .fill(p.accent_soft)
-                        .stroke(Stroke::new(1.0_f32, p.border_accent))
                         .corner_radius(10)
                         .inner_margin(Margin::symmetric(10, 6))
                         .show(ui, |ui| {
@@ -493,13 +500,15 @@ impl eframe::App for FileRescueApp {
                     });
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        // Refresh Drives button
                         let refresh_btn = egui::Button::new(
-                            RichText::new("Refresh Drives").size(14.0).strong(),
+                            RichText::new("Refresh Drives")
+                                .size(14.0)
+                                .strong()
+                                .color(p.text_primary),
                         )
                         .fill(p.glass_button)
-                        .stroke(Stroke::new(1.0_f32, p.border_glass))
-                        .corner_radius(8)
+                        .stroke(Stroke::NONE)
+                        .corner_radius(10)
                         .min_size(Vec2::new(134.0, 36.0));
                         if ui.add_enabled(!busy, refresh_btn).clicked() {
                             self.refresh_drives();
@@ -510,7 +519,6 @@ impl eframe::App for FileRescueApp {
                         // Theme Mode Segmented Pill (System | Dark | Light)
                         egui::Frame::new()
                             .fill(p.glass_card)
-                            .stroke(Stroke::new(1.0_f32, p.border_glass))
                             .corner_radius(10)
                             .inner_margin(Margin::same(3))
                             .show(ui, |ui| {
@@ -525,11 +533,14 @@ impl eframe::App for FileRescueApp {
                                         let bg = lerp_color(Color32::TRANSPARENT, p.accent, anim);
                                         let fg = lerp_color(p.text_secondary, p.text_on_accent, anim);
                                         let btn = egui::Button::new(
-                                            RichText::new(mode.label()).size(13.0).strong().color(fg),
+                                            RichText::new(mode.label())
+                                                .size(13.0)
+                                                .strong()
+                                                .color(fg),
                                         )
                                         .fill(bg)
                                         .stroke(Stroke::NONE)
-                                        .corner_radius(7)
+                                        .corner_radius(8)
                                         .min_size(Vec2::new(64.0, 28.0));
                                         if ui.add(btn).clicked() {
                                             self.theme_mode = mode;
@@ -541,18 +552,17 @@ impl eframe::App for FileRescueApp {
                 });
             });
 
-        // Left Acrylic Sidebar: Drive & Output Controls
+        // Left Acrylic Sidebar: Drive & Output Controls (borderless translucent)
         egui::SidePanel::left("sidebar")
             .resizable(false)
+            .show_separator_line(false)
             .frame(
                 egui::Frame::new()
                     .fill(p.glass_panel)
-                    .stroke(Stroke::new(1.0_f32, p.border_glass))
                     .inner_margin(Margin::symmetric(16, 14)),
             )
             .exact_width(342.0)
             .show(ctx, |ui| {
-                // Step 1 Header
                 step_header(ui, "1", "Select Source Drive", &p);
                 ui.add_space(8.0);
 
@@ -577,13 +587,16 @@ impl eframe::App for FileRescueApp {
                             let hover_t = ctx.animate_bool_responsive(hover_id, was_hovered);
                             let base_fill = lerp_color(p.glass_card, p.glass_card_hover, hover_t);
                             let fill = lerp_color(base_fill, p.glass_card_selected, sel_t);
-                            let border_color = lerp_color(p.border_glass, p.border_accent, sel_t.max(hover_t * 0.5));
-                            let border_w = 1.0_f32 + 0.75_f32 * sel_t;
+                            let border = if is_selected {
+                                Stroke::new(1.5_f32, p.border_accent)
+                            } else {
+                                Stroke::NONE
+                            };
 
                             let resp = egui::Frame::new()
                                 .fill(fill)
-                                .stroke(Stroke::new(border_w, border_color))
-                                .corner_radius(10)
+                                .stroke(border)
+                                .corner_radius(12)
                                 .inner_margin(Margin::symmetric(12, 10))
                                 .show(ui, |ui| {
                                     ui.set_width(ui.available_width());
@@ -627,9 +640,8 @@ impl eframe::App for FileRescueApp {
                                         ui.add_space(6.0);
                                         egui::Frame::new()
                                             .fill(p.amber_bg)
-                                            .stroke(Stroke::new(1.0_f32, p.amber_border))
-                                            .corner_radius(6)
-                                            .inner_margin(Margin::symmetric(8, 4))
+                                            .corner_radius(8)
+                                            .inner_margin(Margin::symmetric(8, 5))
                                             .show(ui, |ui| {
                                                 ui.set_width(ui.available_width());
                                                 ui.label(
@@ -657,11 +669,14 @@ impl eframe::App for FileRescueApp {
 
                 ui.add_space(4.0);
                 let img_btn = egui::Button::new(
-                    RichText::new("Load Disk Image (.img)...").size(14.0).strong(),
+                    RichText::new("Load Disk Image (.img)...")
+                        .size(14.0)
+                        .strong()
+                        .color(p.text_primary),
                 )
                 .fill(p.glass_button)
-                .stroke(Stroke::new(1.0_f32, p.border_glass))
-                .corner_radius(8)
+                .stroke(Stroke::NONE)
+                .corner_radius(10)
                 .min_size(Vec2::new(ui.available_width(), 36.0));
                 if ui.add_enabled(!busy, img_btn).clicked() {
                     if let Some(path) = rfd::FileDialog::new()
@@ -676,7 +691,6 @@ impl eframe::App for FileRescueApp {
                     ui.add_space(6.0);
                     egui::Frame::new()
                         .fill(p.info_bg)
-                        .stroke(Stroke::new(1.0_f32, p.border_accent))
                         .corner_radius(8)
                         .inner_margin(Margin::symmetric(10, 6))
                         .show(ui, |ui| {
@@ -713,7 +727,7 @@ impl eframe::App for FileRescueApp {
                         .color(p.text_on_accent),
                     )
                     .fill(scan_fill)
-                    .stroke(Stroke::new(1.0_f32, p.accent_hover))
+                    .stroke(Stroke::NONE)
                     .corner_radius(10)
                     .min_size(Vec2::new(scan_w, 42.0));
 
@@ -725,10 +739,13 @@ impl eframe::App for FileRescueApp {
                     }
                     if self.scanning {
                         let cancel_btn = egui::Button::new(
-                            RichText::new("Cancel").size(14.0).strong(),
+                            RichText::new("Cancel")
+                                .size(14.0)
+                                .strong()
+                                .color(p.text_primary),
                         )
                         .fill(p.glass_button)
-                        .stroke(Stroke::new(1.0_f32, p.border_glass))
+                        .stroke(Stroke::NONE)
                         .corner_radius(10)
                         .min_size(Vec2::new(86.0, 42.0));
                         if ui.add(cancel_btn).clicked() {
@@ -763,9 +780,7 @@ impl eframe::App for FileRescueApp {
                     }
                 }
 
-                ui.add_space(16.0);
-                ui.separator();
-                ui.add_space(12.0);
+                ui.add_space(18.0);
 
                 // Step 2 Header
                 step_header(ui, "2", "Output Destination", &p);
@@ -776,9 +791,8 @@ impl eframe::App for FileRescueApp {
                     None => "No output folder chosen yet".to_string(),
                 };
                 egui::Frame::new()
-                    .fill(p.glass_input)
-                    .stroke(Stroke::new(1.0_f32, p.border_subtle))
-                    .corner_radius(8)
+                    .fill(p.glass_card)
+                    .corner_radius(10)
                     .inner_margin(Margin::symmetric(10, 8))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
@@ -795,11 +809,14 @@ impl eframe::App for FileRescueApp {
 
                 ui.add_space(8.0);
                 let out_btn = egui::Button::new(
-                    RichText::new("Choose Output Folder...").size(14.0).strong(),
+                    RichText::new("Choose Output Folder...")
+                        .size(14.0)
+                        .strong()
+                        .color(p.text_primary),
                 )
                 .fill(p.glass_button)
-                .stroke(Stroke::new(1.0_f32, p.border_glass))
-                .corner_radius(8)
+                .stroke(Stroke::NONE)
+                .corner_radius(10)
                 .min_size(Vec2::new(ui.available_width(), 36.0));
                 if ui.add_enabled(!busy, out_btn).clicked() {
                     if let Some(folder) = rfd::FileDialog::new().pick_folder() {
@@ -810,7 +827,9 @@ impl eframe::App for FileRescueApp {
                 ui.add_space(8.0);
                 ui.checkbox(
                     &mut self.preserve_structure,
-                    RichText::new("Preserve original folder structure").size(14.0),
+                    RichText::new("Preserve original folder structure")
+                        .size(14.0)
+                        .color(p.text_primary),
                 );
 
                 // Prominent Live Same-Drive Warning
@@ -821,8 +840,8 @@ impl eframe::App for FileRescueApp {
                         ui.add_space(10.0);
                         egui::Frame::new()
                             .fill(p.amber_bg)
-                            .stroke(Stroke::new(1.5_f32, p.amber_border))
-                            .corner_radius(10)
+                            .stroke(Stroke::new(1.0_f32, p.amber_border))
+                            .corner_radius(12)
                             .inner_margin(Margin::symmetric(12, 10))
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
@@ -848,13 +867,13 @@ impl eframe::App for FileRescueApp {
                 }
             });
 
-        // Bottom Acrylic Recovery Action Bar
+        // Bottom Acrylic Action Bar
         egui::TopBottomPanel::bottom("bottom_bar")
+            .show_separator_line(false)
             .frame(
                 egui::Frame::new()
                     .fill(p.glass_bar)
-                    .stroke(Stroke::new(1.0_f32, p.border_glass))
-                    .inner_margin(Margin::symmetric(18, 12)),
+                    .inner_margin(Margin::symmetric(20, 12)),
             )
             .exact_height(68.0)
             .show(ctx, |ui| {
@@ -878,37 +897,6 @@ impl eframe::App for FileRescueApp {
                         .color(p.text_primary),
                     );
 
-                    if self.recovering {
-                        ui.add_space(12.0);
-                        if let Some(prog) = &self.recovery_progress {
-                            let frac = if prog.total_items > 0 {
-                                prog.current_index as f32 / prog.total_items as f32
-                            } else {
-                                0.0
-                            };
-                            ui.add(
-                                egui::ProgressBar::new(frac)
-                                    .desired_width(250.0)
-                                    .desired_height(20.0)
-                                    .text(format!(
-                                        "{}/{}: {}",
-                                        prog.current_index, prog.total_items, prog.current_name
-                                    ))
-                                    .animate(true),
-                            );
-                        }
-                        let cancel_rec_btn = egui::Button::new(
-                            RichText::new("Cancel Recovery").size(14.0).strong(),
-                        )
-                        .fill(p.glass_button)
-                        .stroke(Stroke::new(1.0_f32, p.border_glass))
-                        .corner_radius(8)
-                        .min_size(Vec2::new(136.0, 36.0));
-                        if ui.add(cancel_rec_btn).clicked() {
-                            self.cancel_flag.store(true, Ordering::Relaxed);
-                        }
-                    }
-
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let can_recover = !busy && selected_count > 0 && self.output_dir.is_some();
                         let rec_fill = if self.recovering {
@@ -917,13 +905,17 @@ impl eframe::App for FileRescueApp {
                             p.emerald
                         };
                         let btn = egui::Button::new(
-                            RichText::new(format!("Recover Selected ({selected_count})"))
-                                .size(15.0)
-                                .strong()
-                                .color(p.text_on_accent),
+                            RichText::new(if self.recovering {
+                                format!("Recovering ({selected_count})...")
+                            } else {
+                                format!("Recover Selected ({selected_count})")
+                            })
+                            .size(15.0)
+                            .strong()
+                            .color(p.text_on_accent),
                         )
                         .fill(rec_fill)
-                        .stroke(Stroke::new(1.0_f32, p.emerald_hover))
+                        .stroke(Stroke::NONE)
                         .corner_radius(10)
                         .min_size(Vec2::new(214.0, 42.0));
 
@@ -935,11 +927,14 @@ impl eframe::App for FileRescueApp {
                             if let Some(out) = &self.output_dir {
                                 ui.add_space(6.0);
                                 let open_btn = egui::Button::new(
-                                    RichText::new("Open Output Folder").size(14.0).strong(),
+                                    RichText::new("Open Output Folder")
+                                        .size(14.0)
+                                        .strong()
+                                        .color(p.text_primary),
                                 )
                                 .fill(p.glass_button)
-                                .stroke(Stroke::new(1.0_f32, p.border_glass))
-                                .corner_radius(8)
+                                .stroke(Stroke::NONE)
+                                .corner_radius(10)
                                 .min_size(Vec2::new(164.0, 38.0));
                                 if ui.add(open_btn).clicked() {
                                     let _ = std::process::Command::new("explorer.exe").arg(out).spawn();
@@ -949,6 +944,111 @@ impl eframe::App for FileRescueApp {
                     });
                 });
             });
+
+        // Full-Width Recovery Progress & ETA Panel (visible while recovering)
+        if self.recovering {
+            egui::TopBottomPanel::bottom("recovery_progress_bar")
+                .show_separator_line(false)
+                .frame(
+                    egui::Frame::new()
+                        .fill(p.glass_panel)
+                        .inner_margin(Margin::symmetric(20, 12)),
+                )
+                .show(ctx, |ui| {
+                    let (frac, current_idx, total_items, current_name, bytes_done) =
+                        if let Some(prog) = &self.recovery_progress {
+                            let by_bytes = if self.recovery_total_bytes > 0 {
+                                Some(
+                                    (prog.bytes_written as f32 / self.recovery_total_bytes as f32)
+                                        .clamp(0.0, 1.0),
+                                )
+                            } else {
+                                None
+                            };
+                            let by_items = if prog.total_items > 0 {
+                                (prog.current_index as f32 / prog.total_items as f32)
+                                    .clamp(0.0, 1.0)
+                            } else {
+                                0.0
+                            };
+                            (
+                                by_bytes.unwrap_or(by_items),
+                                prog.current_index,
+                                prog.total_items,
+                                prog.current_name.as_str(),
+                                prog.bytes_written,
+                            )
+                        } else {
+                            (0.0, 0, self.selected_ids.len(), "Preparing recovery...", 0)
+                        };
+
+                    let pct = (frac * 100.0).round() as u32;
+                    let elapsed_secs = self
+                        .recovery_started_at
+                        .map(|t| t.elapsed().as_secs_f32())
+                        .unwrap_or(0.0);
+
+                    let eta_text = if frac > 0.02 && elapsed_secs > 0.5 {
+                        let remaining = (elapsed_secs * (1.0 - frac) / frac).max(0.0);
+                        format!(
+                            "Elapsed: {}   •   Time left: ~{}",
+                            format_duration(elapsed_secs),
+                            format_duration(remaining)
+                        )
+                    } else {
+                        format!("Elapsed: {}   •   Estimating time left...", format_duration(elapsed_secs))
+                    };
+
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("Recovering Files — {pct}%"))
+                                .size(15.0)
+                                .strong()
+                                .color(p.emerald),
+                        );
+                        ui.add_space(10.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "{current_idx} / {total_items}  ({} / {})  —  {current_name}",
+                                format_bytes(bytes_done),
+                                format_bytes(self.recovery_total_bytes)
+                            ))
+                            .size(13.5)
+                            .color(p.text_secondary),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let cancel_rec_btn = egui::Button::new(
+                                RichText::new("Cancel Recovery")
+                                    .size(13.5)
+                                    .strong()
+                                    .color(p.danger),
+                            )
+                            .fill(p.danger_bg)
+                            .stroke(Stroke::NONE)
+                            .corner_radius(8)
+                            .min_size(Vec2::new(132.0, 30.0));
+                            if ui.add(cancel_rec_btn).clicked() {
+                                self.cancel_flag.store(true, Ordering::Relaxed);
+                            }
+                            ui.add_space(12.0);
+                            ui.label(
+                                RichText::new(eta_text)
+                                    .size(13.5)
+                                    .strong()
+                                    .color(p.text_primary),
+                            );
+                        });
+                    });
+                    ui.add_space(6.0);
+                    ui.add(
+                        egui::ProgressBar::new(frac)
+                            .desired_width(ui.available_width())
+                            .desired_height(16.0)
+                            .fill(p.emerald)
+                            .animate(true),
+                    );
+                });
+        }
 
         // Central Panel: Search, Filters, and Virtual-Scrolled File Table
         egui::CentralPanel::default()
@@ -960,15 +1060,14 @@ impl eframe::App for FileRescueApp {
             .show(ctx, |ui| {
                 // Status Banner
                 if let Some((is_err, msg)) = &self.status_banner {
-                    let (fill, border_c, text_c) = if *is_err {
-                        (p.danger_bg, p.danger_border, p.danger)
+                    let (fill, text_c) = if *is_err {
+                        (p.danger_bg, p.danger)
                     } else {
-                        (p.emerald_soft, p.emerald, p.emerald_hover)
+                        (p.emerald_soft, p.emerald_hover)
                     };
                     egui::Frame::new()
                         .fill(fill)
-                        .stroke(Stroke::new(1.2_f32, border_c))
-                        .corner_radius(10)
+                        .corner_radius(12)
                         .inner_margin(Margin::symmetric(14, 10))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
@@ -977,10 +1076,9 @@ impl eframe::App for FileRescueApp {
                     ui.add_space(10.0);
                 }
 
-                // Filter & Search Glass Toolbar
+                // Borderless Translucent Filter & Search Bar
                 egui::Frame::new()
                     .fill(p.glass_card)
-                    .stroke(Stroke::new(1.0_f32, p.border_glass))
                     .corner_radius(12)
                     .inner_margin(Margin::symmetric(14, 10))
                     .show(ui, |ui| {
@@ -994,13 +1092,14 @@ impl eframe::App for FileRescueApp {
                             );
                             let search_edit = egui::TextEdit::singleline(&mut self.search_query)
                                 .hint_text("Filename or path...")
+                                .text_color(p.text_primary)
                                 .desired_width(240.0)
                                 .min_size(Vec2::new(240.0, 30.0));
                             if ui.add(search_edit).changed() {
                                 self.filters_dirty = true;
                             }
 
-                            ui.separator();
+                            ui.add_space(6.0);
                             for cat in [
                                 CategoryFilter::All,
                                 CategoryFilter::FilesOnly,
@@ -1021,14 +1120,7 @@ impl eframe::App for FileRescueApp {
                                     RichText::new(cat.label()).size(13.5).strong().color(fg),
                                 )
                                 .fill(fill)
-                                .stroke(Stroke::new(
-                                    1.0_f32,
-                                    if selected {
-                                        p.accent_hover
-                                    } else {
-                                        p.border_subtle
-                                    },
-                                ))
+                                .stroke(Stroke::NONE)
                                 .corner_radius(8)
                                 .min_size(Vec2::new(0.0, 30.0));
                                 if ui.add(chip).clicked() {
@@ -1037,11 +1129,13 @@ impl eframe::App for FileRescueApp {
                                 }
                             }
 
-                            ui.separator();
+                            ui.add_space(6.0);
                             if ui
                                 .checkbox(
                                     &mut self.good_health_only,
-                                    RichText::new("Good Health Only").size(14.0),
+                                    RichText::new("Good Health Only")
+                                        .size(14.0)
+                                        .color(p.text_primary),
                                 )
                                 .changed()
                             {
@@ -1060,11 +1154,14 @@ impl eframe::App for FileRescueApp {
                     );
                     ui.add_space(8.0);
                     let sel_all_btn = egui::Button::new(
-                        RichText::new("Select All Visible").size(13.0).strong(),
+                        RichText::new("Select All Visible")
+                            .size(13.0)
+                            .strong()
+                            .color(p.text_primary),
                     )
                     .fill(p.glass_button)
-                    .stroke(Stroke::new(1.0_f32, p.border_glass))
-                    .corner_radius(7)
+                    .stroke(Stroke::NONE)
+                    .corner_radius(8)
                     .min_size(Vec2::new(132.0, 30.0));
                     if ui.add(sel_all_btn).clicked() {
                         for &idx in &self.filtered_indices {
@@ -1073,11 +1170,14 @@ impl eframe::App for FileRescueApp {
                     }
 
                     let clear_btn = egui::Button::new(
-                        RichText::new("Clear Selection").size(13.0).strong(),
+                        RichText::new("Clear Selection")
+                            .size(13.0)
+                            .strong()
+                            .color(p.text_primary),
                     )
                     .fill(p.glass_button)
-                    .stroke(Stroke::new(1.0_f32, p.border_glass))
-                    .corner_radius(7)
+                    .stroke(Stroke::NONE)
+                    .corner_radius(8)
                     .min_size(Vec2::new(124.0, 30.0));
                     if ui.add(clear_btn).clicked() {
                         self.selected_ids.clear();
@@ -1089,9 +1189,8 @@ impl eframe::App for FileRescueApp {
                     ui.centered_and_justified(|ui| {
                         egui::Frame::new()
                             .fill(p.glass_card)
-                            .stroke(Stroke::new(1.0_f32, p.border_glass))
-                            .corner_radius(16)
-                            .inner_margin(Margin::symmetric(32, 28))
+                            .corner_radius(18)
+                            .inner_margin(Margin::symmetric(34, 30))
                             .show(ui, |ui| {
                                 ui.set_max_width(480.0);
                                 ui.vertical_centered(|ui| {
@@ -1115,6 +1214,7 @@ impl eframe::App for FileRescueApp {
                                             "Tip: Always recover files to a different drive or USB stick when possible.",
                                         )
                                         .size(13.5)
+                                        .strong()
                                         .color(p.amber),
                                     );
                                 });
@@ -1123,19 +1223,18 @@ impl eframe::App for FileRescueApp {
                     return;
                 }
 
-                // Frosted Glass Table Container
+                // Borderless Translucent Table Container
                 egui::Frame::new()
                     .fill(p.glass_panel)
-                    .stroke(Stroke::new(1.0_f32, p.border_glass))
-                    .corner_radius(12)
+                    .corner_radius(14)
                     .inner_margin(Margin::same(0))
                     .show(ui, |ui| {
                         // Table Header
                         egui::Frame::new()
                             .fill(p.glass_table_header)
                             .corner_radius(CornerRadius {
-                                nw: 12,
-                                ne: 12,
+                                nw: 14,
+                                ne: 14,
                                 sw: 0,
                                 se: 0,
                             })
@@ -1146,25 +1245,37 @@ impl eframe::App for FileRescueApp {
                                     ui.add_sized(
                                         [58.0, 20.0],
                                         egui::Label::new(
-                                            RichText::new("Type").size(13.5).strong().color(p.text_secondary),
+                                            RichText::new("Type")
+                                                .size(13.5)
+                                                .strong()
+                                                .color(p.text_secondary),
                                         ),
                                     );
                                     ui.add_sized(
                                         [220.0, 20.0],
                                         egui::Label::new(
-                                            RichText::new("Name").size(13.5).strong().color(p.text_secondary),
+                                            RichText::new("Name")
+                                                .size(13.5)
+                                                .strong()
+                                                .color(p.text_secondary),
                                         ),
                                     );
                                     ui.add_sized(
                                         [96.0, 20.0],
                                         egui::Label::new(
-                                            RichText::new("Size").size(13.5).strong().color(p.text_secondary),
+                                            RichText::new("Size")
+                                                .size(13.5)
+                                                .strong()
+                                                .color(p.text_secondary),
                                         ),
                                     );
                                     ui.add_sized(
                                         [100.0, 20.0],
                                         egui::Label::new(
-                                            RichText::new("Health").size(13.5).strong().color(p.text_secondary),
+                                            RichText::new("Health")
+                                                .size(13.5)
+                                                .strong()
+                                                .color(p.text_secondary),
                                         ),
                                     );
                                     ui.label(
@@ -1304,8 +1415,8 @@ impl eframe::App for FileRescueApp {
                     egui::Frame::new()
                         .fill(p.glass_modal)
                         .stroke(Stroke::new(1.5_f32, p.amber_border))
-                        .corner_radius(14)
-                        .inner_margin(Margin::same(20)),
+                        .corner_radius(16)
+                        .inner_margin(Margin::same(22)),
                 )
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .fixed_size([500.0, 0.0])
@@ -1313,7 +1424,6 @@ impl eframe::App for FileRescueApp {
                     ui.add_space(4.0);
                     egui::Frame::new()
                         .fill(p.amber_bg)
-                        .stroke(Stroke::new(1.0_f32, p.amber_border))
                         .corner_radius(10)
                         .inner_margin(Margin::symmetric(14, 12))
                         .show(ui, |ui| {
@@ -1345,7 +1455,8 @@ impl eframe::App for FileRescueApp {
                                     .color(Color32::from_rgb(17, 24, 39)),
                             )
                             .fill(Color32::from_rgb(250, 204, 21))
-                            .corner_radius(8)
+                            .stroke(Stroke::NONE)
+                            .corner_radius(10)
                             .min_size(Vec2::new(150.0, 38.0));
                             if ui.add(proceed_btn).clicked() {
                                 proceed = true;
@@ -1354,11 +1465,14 @@ impl eframe::App for FileRescueApp {
 
                             ui.add_space(8.0);
                             let cancel_btn = egui::Button::new(
-                                RichText::new("Cancel").size(14.5).strong(),
+                                RichText::new("Cancel")
+                                    .size(14.5)
+                                    .strong()
+                                    .color(p.text_primary),
                             )
                             .fill(p.glass_button)
-                            .stroke(Stroke::new(1.0_f32, p.border_glass))
-                            .corner_radius(8)
+                            .stroke(Stroke::NONE)
+                            .corner_radius(10)
                             .min_size(Vec2::new(104.0, 38.0));
                             if ui.add(cancel_btn).clicked() {
                                 close = true;
@@ -1381,7 +1495,6 @@ fn step_header(ui: &mut egui::Ui, num: &str, title: &str, p: &Palette) {
     ui.horizontal(|ui| {
         egui::Frame::new()
             .fill(p.accent_soft)
-            .stroke(Stroke::new(1.0_f32, p.border_accent))
             .corner_radius(8)
             .inner_margin(Margin::symmetric(8, 2))
             .show(ui, |ui| {
@@ -1422,5 +1535,19 @@ fn format_bytes(bytes: u64) -> String {
         format!("{:.1} KB", b / KB)
     } else {
         format!("{bytes} B")
+    }
+}
+
+fn format_duration(secs: f32) -> String {
+    let total = secs.max(0.0).round() as u64;
+    let h = total / 3600;
+    let m = (total % 3600) / 60;
+    let s = total % 60;
+    if h > 0 {
+        format!("{h}h {m:02}m {s:02}s")
+    } else if m > 0 {
+        format!("{m}m {s:02}s")
+    } else {
+        format!("{s}s")
     }
 }
