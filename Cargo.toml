@@ -1,0 +1,28 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/filerescue-core",
+    "crates/filerescue-ui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+thiserror = "2.0"
+eframe = "0.31"
+egui = "0.31"
+rfd = "0.15"
+winresource = "0.1"
+
+[workspace.dependencies.windows]
+version = "0.59"
+features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+]

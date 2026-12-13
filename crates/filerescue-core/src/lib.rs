@@ -1,0 +1,73 @@
+//! Core recovery engine for FileRescue.
+//!
+//! This crate handles raw Windows volume access, NTFS parsing,
+//! deleted file discovery, and safe cluster recovery.
+
+pub mod io;
+pub mod ntfs;
+pub mod recovery;
+
+pub use io::{list_drives, DriveInfo, DriveKind, ImageFileReader, RawReader, VolumeReader};
+pub use ntfs::{scan_ntfs, DataRun, DataSource, NtfsBootSector, ScanProgress, ScanResult};
+pub use recovery::{
+    is_same_drive, recover_items, validate_output_dir, RecoveryProgress, RecoverySummary,
+};
+
+use thiserror::Error;
+
+/// Errors returned by the FileRescue core engine.
+#[derive(Debug, Error)]
+pub enum RescueError {
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error("Access denied. Please run FileRescue as Administrator.")]
+    AccessDenied,
+
+    #[error("Unsupported or invalid filesystem: {0}")]
+    InvalidFilesystem(String),
+
+    #[error("Invalid recovery destination: {0}")]
+    InvalidDestination(String),
+}
+
+pub type Result<T> = std::result::Result<T, RescueError>;
+
+/// Estimated recoverability of a deleted file based on cluster allocation checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecoveryHealth {
+    /// All clusters are currently unallocated and likely intact.
+    Good,
+    /// Some clusters have been reused by other files.
+    PartiallyOverwritten,
+    /// All clusters appear to be reused.
+    Overwritten,
+    /// Recoverability could not be determined.
+    Unknown,
+}
+
+impl RecoveryHealth {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Good => "Good",
+            Self::PartiallyOverwritten => "Partial",
+            Self::Overwritten => "Overwritten",
+            Self::Unknown => "Unknown",
+        }
+    }
+}
+
+/// Metadata and data location for a discovered deleted file or folder.
+#[derive(Debug, Clone)]
+pub struct DeletedFile {
+    pub id: u64,
+    pub name: String,
+    pub path: String,
+    pub size_bytes: u64,
+    pub is_dir: bool,
+    pub parent_id: u64,
+    pub modified_filetime: Option<u64>,
+    pub health: RecoveryHealth,
+    pub cluster_size: u32,
+    pub data: DataSource,
+}

@@ -1,0 +1,20 @@
+[package]
+name = "filerescue-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Native Windows GUI for FileRescue."
+
+[features]
+default = []
+# Enable to embed a UAC manifest requesting Administrator privileges at launch.
+require-admin = []
+
+[dependencies]
+filerescue-core = { path = "../filerescue-core" }
+eframe.workspace = true
+egui.workspace = true
+rfd.workspace = true
+
+[build-dependencies]
+winresource.workspace = true

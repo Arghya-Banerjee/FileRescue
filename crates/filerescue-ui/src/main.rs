@@ -1,0 +1,1426 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod theme;
+
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
+use std::thread;
+
+use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
+use filerescue_core::{
+    is_same_drive, list_drives, recover_items, scan_ntfs, validate_output_dir, DeletedFile,
+    DriveInfo, ImageFileReader, RawReader, RecoveryHealth, RecoveryProgress, RecoverySummary,
+    RescueError, ScanProgress, VolumeReader,
+};
+use theme::{
+    apply_theme_visuals, configure_typography_and_spacing, lerp_color, paint_acrylic_backdrop,
+    Palette, ThemeMode,
+};
+
+fn main() -> eframe::Result<()> {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1240.0, 800.0])
+            .with_min_inner_size([940.0, 620.0])
+            .with_title("FileRescue — Free Windows File Recovery"),
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "FileRescue",
+        options,
+        Box::new(|cc| {
+            configure_typography_and_spacing(&cc.egui_ctx);
+            apply_theme_visuals(&cc.egui_ctx, ThemeMode::System);
+            Ok(Box::new(FileRescueApp::new()))
+        }),
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CategoryFilter {
+    All,
+    FilesOnly,
+    FoldersOnly,
+    Photos,
+    Documents,
+    Videos,
+    Archives,
+}
+
+impl CategoryFilter {
+    fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::FilesOnly => "Files",
+            Self::FoldersOnly => "Folders",
+            Self::Photos => "Photos",
+            Self::Documents => "Docs",
+            Self::Videos => "Videos",
+            Self::Archives => "Archives",
+        }
+    }
+
+    fn matches(self, item: &DeletedFile) -> bool {
+        match self {
+            Self::All => true,
+            Self::FilesOnly => !item.is_dir,
+            Self::FoldersOnly => item.is_dir,
+            Self::Photos => {
+                has_ext(&item.name, &["jpg", "jpeg", "png", "gif", "webp", "bmp", "heic", "raw"])
+            }
+            Self::Documents => has_ext(
+                &item.name,
+                &["pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "md", "csv"],
+            ),
+            Self::Videos => has_ext(&item.name, &["mp4", "mkv", "mov", "avi", "wmv", "webm"]),
+            Self::Archives => has_ext(&item.name, &["zip", "rar", "7z", "tar", "gz"]),
+        }
+    }
+}
+
+fn has_ext(name: &str, exts: &[&str]) -> bool {
+    let Some((_, ext)) = name.rsplit_once('.') else {
+        return false;
+    };
+    exts.iter().any(|e| ext.eq_ignore_ascii_case(e))
+}
+
+#[derive(Debug, Clone)]
+enum ScanSource {
+    Drive(char),
+    Image(PathBuf),
+}
+
+enum WorkerEvent {
+    ScanProgress(ScanProgress),
+    ScanFinished {
+        items: Vec<DeletedFile>,
+        cancelled: bool,
+    },
+    ScanFailed(String),
+    RecoveryProgress(RecoveryProgress),
+    RecoveryFinished(RecoverySummary),
+    RecoveryFailed(String),
+}
+
+struct FileRescueApp {
+    theme_mode: ThemeMode,
+    drives: Vec<DriveInfo>,
+    selected_source: Option<ScanSource>,
+    output_dir: Option<PathBuf>,
+    preserve_structure: bool,
+
+    // Scan state
+    scanning: bool,
+    scan_progress: Option<ScanProgress>,
+    items: Vec<DeletedFile>,
+    selected_ids: HashSet<u64>,
+
+    // Filters
+    search_query: String,
+    category_filter: CategoryFilter,
+    good_health_only: bool,
+    filtered_indices: Vec<usize>,
+    filters_dirty: bool,
+
+    // Recovery state
+    recovering: bool,
+    recovery_progress: Option<RecoveryProgress>,
+    last_summary: Option<RecoverySummary>,
+
+    // Status / errors
+    status_banner: Option<(bool, String)>, // (is_error, message)
+    show_same_drive_warning_dialog: bool,
+
+    // Background channel & cancellation
+    cancel_flag: Arc<AtomicBool>,
+    rx: Option<mpsc::Receiver<WorkerEvent>>,
+}
+
+impl FileRescueApp {
+    fn new() -> Self {
+        let drives = list_drives();
+        let selected_source = drives.first().map(|d| ScanSource::Drive(d.letter));
+        Self {
+            theme_mode: ThemeMode::System,
+            drives,
+            selected_source,
+            output_dir: None,
+            preserve_structure: true,
+            scanning: false,
+            scan_progress: None,
+            items: Vec::new(),
+            selected_ids: HashSet::new(),
+            search_query: String::new(),
+            category_filter: CategoryFilter::All,
+            good_health_only: false,
+            filtered_indices: Vec::new(),
+            filters_dirty: true,
+            recovering: false,
+            recovery_progress: None,
+            last_summary: None,
+            status_banner: None,
+            show_same_drive_warning_dialog: false,
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+            rx: None,
+        }
+    }
+
+    fn refresh_drives(&mut self) {
+        self.drives = list_drives();
+    }
+
+    fn rebuild_filter_if_needed(&mut self) {
+        if !self.filters_dirty {
+            return;
+        }
+        self.filters_dirty = false;
+        let query = self.search_query.trim().to_ascii_lowercase();
+        self.filtered_indices.clear();
+
+        for (idx, item) in self.items.iter().enumerate() {
+            if !self.category_filter.matches(item) {
+                continue;
+            }
+            if self.good_health_only && item.health != RecoveryHealth::Good {
+                continue;
+            }
+            if !query.is_empty()
+                && !item.name.to_ascii_lowercase().contains(&query)
+                && !item.path.to_ascii_lowercase().contains(&query)
+            {
+                continue;
+            }
+            self.filtered_indices.push(idx);
+        }
+    }
+
+    fn open_reader_for_source(source: &ScanSource) -> filerescue_core::Result<Arc<dyn RawReader>> {
+        match source {
+            ScanSource::Drive(letter) => Ok(Arc::new(VolumeReader::open(*letter)?)),
+            ScanSource::Image(path) => Ok(Arc::new(ImageFileReader::open(path)?)),
+        }
+    }
+
+    fn start_scan(&mut self, ctx: &egui::Context) {
+        let Some(source) = self.selected_source.clone() else {
+            self.status_banner = Some((true, "Please select a drive or disk image first.".into()));
+            return;
+        };
+
+        self.scanning = true;
+        self.scan_progress = None;
+        self.items.clear();
+        self.selected_ids.clear();
+        self.filtered_indices.clear();
+        self.filters_dirty = true;
+        self.last_summary = None;
+        self.status_banner = None;
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.cancel_flag = cancel.clone();
+        let (tx, rx) = mpsc::channel();
+        self.rx = Some(rx);
+        let ctx_clone = ctx.clone();
+
+        thread::spawn(move || {
+            let root_prefix = match &source {
+                ScanSource::Drive(letter) => format!("{letter}:\\"),
+                ScanSource::Image(_) => "IMG:\\".to_string(),
+            };
+
+            let reader = match Self::open_reader_for_source(&source) {
+                Ok(r) => r,
+                Err(RescueError::AccessDenied) => {
+                    let _ = tx.send(WorkerEvent::ScanFailed(
+                        "Access denied. Please restart FileRescue as Administrator to read raw drives.".into(),
+                    ));
+                    ctx_clone.request_repaint();
+                    return;
+                }
+                Err(e) => {
+                    let _ = tx.send(WorkerEvent::ScanFailed(e.to_string()));
+                    ctx_clone.request_repaint();
+                    return;
+                }
+            };
+
+            match scan_ntfs(reader.as_ref(), &root_prefix, &cancel, |progress| {
+                let _ = tx.send(WorkerEvent::ScanProgress(progress));
+                ctx_clone.request_repaint();
+            }) {
+                Ok(res) => {
+                    let _ = tx.send(WorkerEvent::ScanFinished {
+                        items: res.deleted_items,
+                        cancelled: res.cancelled,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(WorkerEvent::ScanFailed(e.to_string()));
+                }
+            }
+            ctx_clone.request_repaint();
+        });
+    }
+
+    fn start_recovery(&mut self, ctx: &egui::Context, allow_same_drive: bool) {
+        let Some(source) = self.selected_source.clone() else {
+            return;
+        };
+        let Some(dest_dir) = self.output_dir.clone() else {
+            self.status_banner = Some((true, "Please choose an output folder first.".into()));
+            return;
+        };
+
+        let source_letter = match source {
+            ScanSource::Drive(letter) => Some(letter),
+            ScanSource::Image(_) => None,
+        };
+
+        if !allow_same_drive && is_same_drive(source_letter, &dest_dir) {
+            self.show_same_drive_warning_dialog = true;
+            return;
+        }
+
+        if let Err(e) = validate_output_dir(source_letter, &dest_dir, allow_same_drive) {
+            self.status_banner = Some((true, e.to_string()));
+            return;
+        }
+
+        let selected_items: Vec<DeletedFile> = self
+            .items
+            .iter()
+            .filter(|it| self.selected_ids.contains(&it.id))
+            .cloned()
+            .collect();
+
+        if selected_items.is_empty() {
+            self.status_banner =
+                Some((true, "No files or folders are checked for recovery.".into()));
+            return;
+        }
+
+        self.recovering = true;
+        self.recovery_progress = None;
+        self.last_summary = None;
+        self.status_banner = None;
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.cancel_flag = cancel.clone();
+        let (tx, rx) = mpsc::channel();
+        self.rx = Some(rx);
+        let preserve = self.preserve_structure;
+        let ctx_clone = ctx.clone();
+
+        thread::spawn(move || {
+            let reader = match Self::open_reader_for_source(&source) {
+                Ok(r) => r,
+                Err(e) => {
+                    let _ = tx.send(WorkerEvent::RecoveryFailed(e.to_string()));
+                    ctx_clone.request_repaint();
+                    return;
+                }
+            };
+
+            let refs: Vec<&DeletedFile> = selected_items.iter().collect();
+            match recover_items(reader.as_ref(), &refs, &dest_dir, preserve, &cancel, |p| {
+                let _ = tx.send(WorkerEvent::RecoveryProgress(p));
+                ctx_clone.request_repaint();
+            }) {
+                Ok(summary) => {
+                    let _ = tx.send(WorkerEvent::RecoveryFinished(summary));
+                }
+                Err(e) => {
+                    let _ = tx.send(WorkerEvent::RecoveryFailed(e.to_string()));
+                }
+            }
+            ctx_clone.request_repaint();
+        });
+    }
+
+    fn poll_worker(&mut self) {
+        let Some(rx) = &self.rx else {
+            return;
+        };
+        let mut finished = false;
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                WorkerEvent::ScanProgress(p) => {
+                    self.scan_progress = Some(p);
+                }
+                WorkerEvent::ScanFinished { items, cancelled } => {
+                    self.scanning = false;
+                    let count = items.len();
+                    self.items = items;
+                    self.filters_dirty = true;
+                    finished = true;
+                    self.status_banner = Some((
+                        false,
+                        if cancelled {
+                            format!("Scan cancelled. Found {count} deleted items so far.")
+                        } else {
+                            format!("Scan complete. Found {count} deleted items.")
+                        },
+                    ));
+                }
+                WorkerEvent::ScanFailed(msg) => {
+                    self.scanning = false;
+                    finished = true;
+                    self.status_banner = Some((true, msg));
+                }
+                WorkerEvent::RecoveryProgress(p) => {
+                    self.recovery_progress = Some(p);
+                }
+                WorkerEvent::RecoveryFinished(summary) => {
+                    self.recovering = false;
+                    finished = true;
+                    let msg = format!(
+                        "Recovered {} file(s) and {} folder(s) ({}){}",
+                        summary.recovered_files,
+                        summary.recovered_dirs,
+                        format_bytes(summary.total_bytes_written),
+                        if summary.failed_items.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" — {} failed", summary.failed_items.len())
+                        }
+                    );
+                    let has_err = !summary.failed_items.is_empty();
+                    self.last_summary = Some(summary);
+                    self.status_banner = Some((has_err, msg));
+                }
+                WorkerEvent::RecoveryFailed(msg) => {
+                    self.recovering = false;
+                    finished = true;
+                    self.status_banner = Some((true, msg));
+                }
+            }
+        }
+        if finished {
+            self.rx = None;
+        }
+    }
+
+    fn toggle_item_selection(&mut self, item_idx: usize, checked: bool) {
+        let item = &self.items[item_idx];
+        let id = item.id;
+        let is_dir = item.is_dir;
+        let folder_prefix = if is_dir {
+            Some(format!("{}\\", item.path.trim_end_matches(['\\', '/'])))
+        } else {
+            None
+        };
+
+        if checked {
+            self.selected_ids.insert(id);
+        } else {
+            self.selected_ids.remove(&id);
+        }
+
+        // Checking or unchecking a folder also checks/unchecks all discovered items inside it.
+        if let Some(prefix) = folder_prefix {
+            let prefix_lower = prefix.to_ascii_lowercase();
+            for other in &self.items {
+                if other.path.to_ascii_lowercase().starts_with(&prefix_lower) {
+                    if checked {
+                        self.selected_ids.insert(other.id);
+                    } else {
+                        self.selected_ids.remove(&other.id);
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl eframe::App for FileRescueApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_worker();
+        self.rebuild_filter_if_needed();
+
+        let p = apply_theme_visuals(ctx, self.theme_mode);
+        let busy = self.scanning || self.recovering;
+
+        // Subtle breathing pulse only while scanning or recovering
+        let pulse = if busy {
+            ctx.request_repaint_after(std::time::Duration::from_millis(32));
+            let t = ctx.input(|i| i.time) as f32;
+            (t * 2.2).sin() * 0.5 + 0.5
+        } else {
+            0.0
+        };
+
+        paint_acrylic_backdrop(ctx, &p, pulse);
+
+        // Top Acrylic Header Bar
+        egui::TopBottomPanel::top("top_header")
+            .frame(
+                egui::Frame::new()
+                    .fill(p.glass_bar)
+                    .stroke(Stroke::new(1.0_f32, p.border_glass))
+                    .inner_margin(Margin::symmetric(18, 12)),
+            )
+            .exact_height(64.0)
+            .show(ctx, |ui| {
+                ui.horizontal_centered(|ui| {
+                    // Brand badge
+                    egui::Frame::new()
+                        .fill(p.accent_soft)
+                        .stroke(Stroke::new(1.0_f32, p.border_accent))
+                        .corner_radius(10)
+                        .inner_margin(Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            ui.label(RichText::new("FR").size(15.0).strong().color(p.accent));
+                        });
+
+                    ui.add_space(6.0);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        ui.label(
+                            RichText::new("FileRescue")
+                                .size(21.0)
+                                .strong()
+                                .color(p.text_primary),
+                        );
+                        ui.label(
+                            RichText::new("Free & Open-Source Windows File Recovery")
+                                .size(13.0)
+                                .color(p.text_muted),
+                        );
+                    });
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        // Refresh Drives button
+                        let refresh_btn = egui::Button::new(
+                            RichText::new("Refresh Drives").size(14.0).strong(),
+                        )
+                        .fill(p.glass_button)
+                        .stroke(Stroke::new(1.0_f32, p.border_glass))
+                        .corner_radius(8)
+                        .min_size(Vec2::new(134.0, 36.0));
+                        if ui.add_enabled(!busy, refresh_btn).clicked() {
+                            self.refresh_drives();
+                        }
+
+                        ui.add_space(10.0);
+
+                        // Theme Mode Segmented Pill (System | Dark | Light)
+                        egui::Frame::new()
+                            .fill(p.glass_card)
+                            .stroke(Stroke::new(1.0_f32, p.border_glass))
+                            .corner_radius(10)
+                            .inner_margin(Margin::same(3))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 3.0;
+                                    for mode in ThemeMode::ALL {
+                                        let active = self.theme_mode == mode;
+                                        let anim = ctx.animate_bool_responsive(
+                                            egui::Id::new(("theme_mode", mode as u8)),
+                                            active,
+                                        );
+                                        let bg = lerp_color(Color32::TRANSPARENT, p.accent, anim);
+                                        let fg = lerp_color(p.text_secondary, p.text_on_accent, anim);
+                                        let btn = egui::Button::new(
+                                            RichText::new(mode.label()).size(13.0).strong().color(fg),
+                                        )
+                                        .fill(bg)
+                                        .stroke(Stroke::NONE)
+                                        .corner_radius(7)
+                                        .min_size(Vec2::new(64.0, 28.0));
+                                        if ui.add(btn).clicked() {
+                                            self.theme_mode = mode;
+                                        }
+                                    }
+                                });
+                            });
+                    });
+                });
+            });
+
+        // Left Acrylic Sidebar: Drive & Output Controls
+        egui::SidePanel::left("sidebar")
+            .resizable(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(p.glass_panel)
+                    .stroke(Stroke::new(1.0_f32, p.border_glass))
+                    .inner_margin(Margin::symmetric(16, 14)),
+            )
+            .exact_width(342.0)
+            .show(ctx, |ui| {
+                // Step 1 Header
+                step_header(ui, "1", "Select Source Drive", &p);
+                ui.add_space(8.0);
+
+                egui::ScrollArea::vertical()
+                    .id_salt("drive_list_scroll")
+                    .max_height(268.0)
+                    .show(ui, |ui| {
+                        for drive in &self.drives {
+                            let is_selected = matches!(
+                                self.selected_source,
+                                Some(ScanSource::Drive(l)) if l == drive.letter
+                            );
+                            let sel_t = ctx.animate_bool_responsive(
+                                egui::Id::new(("drive_sel", drive.letter)),
+                                is_selected,
+                            );
+
+                            let hover_id = ui.make_persistent_id(("drive_hover", drive.letter));
+                            let was_hovered = ui.ctx().memory(|m| {
+                                m.data.get_temp::<bool>(hover_id).unwrap_or(false)
+                            });
+                            let hover_t = ctx.animate_bool_responsive(hover_id, was_hovered);
+                            let base_fill = lerp_color(p.glass_card, p.glass_card_hover, hover_t);
+                            let fill = lerp_color(base_fill, p.glass_card_selected, sel_t);
+                            let border_color = lerp_color(p.border_glass, p.border_accent, sel_t.max(hover_t * 0.5));
+                            let border_w = 1.0_f32 + 0.75_f32 * sel_t;
+
+                            let resp = egui::Frame::new()
+                                .fill(fill)
+                                .stroke(Stroke::new(border_w, border_color))
+                                .corner_radius(10)
+                                .inner_margin(Margin::symmetric(12, 10))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.horizontal(|ui| {
+                                        let title = if drive.label.is_empty() {
+                                            format!("{}:\\ ({})", drive.letter, drive.kind.label())
+                                        } else {
+                                            format!("{}:\\ {}", drive.letter, drive.label)
+                                        };
+                                        ui.label(
+                                            RichText::new(title)
+                                                .size(15.0)
+                                                .strong()
+                                                .color(p.text_primary),
+                                        );
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if !drive.filesystem.is_empty() {
+                                                    pill_badge(
+                                                        ui,
+                                                        &drive.filesystem,
+                                                        p.accent_soft,
+                                                        p.accent,
+                                                    );
+                                                }
+                                            },
+                                        );
+                                    });
+                                    ui.add_space(3.0);
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} free of {}",
+                                            format_bytes(drive.free_bytes),
+                                            format_bytes(drive.total_bytes)
+                                        ))
+                                        .size(13.0)
+                                        .color(p.text_secondary),
+                                    );
+                                    if drive.is_ssd_trim == Some(true) {
+                                        ui.add_space(6.0);
+                                        egui::Frame::new()
+                                            .fill(p.amber_bg)
+                                            .stroke(Stroke::new(1.0_f32, p.amber_border))
+                                            .corner_radius(6)
+                                            .inner_margin(Margin::symmetric(8, 4))
+                                            .show(ui, |ui| {
+                                                ui.set_width(ui.available_width());
+                                                ui.label(
+                                                    RichText::new(
+                                                        "SSD (TRIM active) — recovery may be limited",
+                                                    )
+                                                    .size(12.5)
+                                                    .strong()
+                                                    .color(p.amber),
+                                                );
+                                            });
+                                    }
+                                })
+                                .response;
+
+                            let click_resp = resp.interact(egui::Sense::click());
+                            let hovered_now = click_resp.hovered();
+                            ui.ctx().memory_mut(|m| m.data.insert_temp(hover_id, hovered_now));
+                            if !busy && click_resp.clicked() {
+                                self.selected_source = Some(ScanSource::Drive(drive.letter));
+                            }
+                            ui.add_space(6.0);
+                        }
+                    });
+
+                ui.add_space(4.0);
+                let img_btn = egui::Button::new(
+                    RichText::new("Load Disk Image (.img)...").size(14.0).strong(),
+                )
+                .fill(p.glass_button)
+                .stroke(Stroke::new(1.0_f32, p.border_glass))
+                .corner_radius(8)
+                .min_size(Vec2::new(ui.available_width(), 36.0));
+                if ui.add_enabled(!busy, img_btn).clicked() {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("Raw Disk Image", &["img", "raw", "bin"])
+                        .pick_file()
+                    {
+                        self.selected_source = Some(ScanSource::Image(path));
+                    }
+                }
+
+                if let Some(ScanSource::Image(path)) = &self.selected_source {
+                    ui.add_space(6.0);
+                    egui::Frame::new()
+                        .fill(p.info_bg)
+                        .stroke(Stroke::new(1.0_f32, p.border_accent))
+                        .corner_radius(8)
+                        .inner_margin(Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(
+                                RichText::new(format!("Image: {}", path.display()))
+                                    .size(13.0)
+                                    .strong()
+                                    .color(p.info),
+                            );
+                        });
+                }
+
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    let scan_fill = if self.scanning {
+                        lerp_color(p.accent, p.accent_hover, pulse)
+                    } else {
+                        p.accent
+                    };
+                    let scan_w = if self.scanning {
+                        (ui.available_width() - 94.0).max(160.0)
+                    } else {
+                        ui.available_width()
+                    };
+                    let scan_btn = egui::Button::new(
+                        RichText::new(if self.scanning {
+                            "Scanning..."
+                        } else {
+                            "Scan for Deleted Files"
+                        })
+                        .size(15.0)
+                        .strong()
+                        .color(p.text_on_accent),
+                    )
+                    .fill(scan_fill)
+                    .stroke(Stroke::new(1.0_f32, p.accent_hover))
+                    .corner_radius(10)
+                    .min_size(Vec2::new(scan_w, 42.0));
+
+                    if ui
+                        .add_enabled(!busy && self.selected_source.is_some(), scan_btn)
+                        .clicked()
+                    {
+                        self.start_scan(ctx);
+                    }
+                    if self.scanning {
+                        let cancel_btn = egui::Button::new(
+                            RichText::new("Cancel").size(14.0).strong(),
+                        )
+                        .fill(p.glass_button)
+                        .stroke(Stroke::new(1.0_f32, p.border_glass))
+                        .corner_radius(10)
+                        .min_size(Vec2::new(86.0, 42.0));
+                        if ui.add(cancel_btn).clicked() {
+                            self.cancel_flag.store(true, Ordering::Relaxed);
+                        }
+                    }
+                });
+
+                if let Some(prog) = &self.scan_progress {
+                    if self.scanning {
+                        ui.add_space(8.0);
+                        let frac = if prog.total_records > 0 {
+                            (prog.records_scanned as f32 / prog.total_records as f32).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        ui.add(
+                            egui::ProgressBar::new(frac)
+                                .desired_height(18.0)
+                                .show_percentage()
+                                .animate(true),
+                        );
+                        ui.add_space(3.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "Records: {} / {}   |   Found: {}",
+                                prog.records_scanned, prog.total_records, prog.deleted_found
+                            ))
+                            .size(13.0)
+                            .color(p.text_secondary),
+                        );
+                    }
+                }
+
+                ui.add_space(16.0);
+                ui.separator();
+                ui.add_space(12.0);
+
+                // Step 2 Header
+                step_header(ui, "2", "Output Destination", &p);
+                ui.add_space(8.0);
+
+                let out_text = match &self.output_dir {
+                    Some(dir) => dir.display().to_string(),
+                    None => "No output folder chosen yet".to_string(),
+                };
+                egui::Frame::new()
+                    .fill(p.glass_input)
+                    .stroke(Stroke::new(1.0_f32, p.border_subtle))
+                    .corner_radius(8)
+                    .inner_margin(Margin::symmetric(10, 8))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(
+                            RichText::new(out_text)
+                                .size(13.5)
+                                .color(if self.output_dir.is_some() {
+                                    p.text_primary
+                                } else {
+                                    p.text_muted
+                                }),
+                        );
+                    });
+
+                ui.add_space(8.0);
+                let out_btn = egui::Button::new(
+                    RichText::new("Choose Output Folder...").size(14.0).strong(),
+                )
+                .fill(p.glass_button)
+                .stroke(Stroke::new(1.0_f32, p.border_glass))
+                .corner_radius(8)
+                .min_size(Vec2::new(ui.available_width(), 36.0));
+                if ui.add_enabled(!busy, out_btn).clicked() {
+                    if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+                        self.output_dir = Some(folder);
+                    }
+                }
+
+                ui.add_space(8.0);
+                ui.checkbox(
+                    &mut self.preserve_structure,
+                    RichText::new("Preserve original folder structure").size(14.0),
+                );
+
+                // Prominent Live Same-Drive Warning
+                if let (Some(ScanSource::Drive(src)), Some(dest)) =
+                    (&self.selected_source, &self.output_dir)
+                {
+                    if is_same_drive(Some(*src), dest) {
+                        ui.add_space(10.0);
+                        egui::Frame::new()
+                            .fill(p.amber_bg)
+                            .stroke(Stroke::new(1.5_f32, p.amber_border))
+                            .corner_radius(10)
+                            .inner_margin(Margin::symmetric(12, 10))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.label(
+                                    RichText::new(format!(
+                                        "WARNING: Same Drive ({}:\\)",
+                                        src.to_ascii_uppercase()
+                                    ))
+                                    .size(14.0)
+                                    .strong()
+                                    .color(p.amber),
+                                );
+                                ui.add_space(3.0);
+                                ui.label(
+                                    RichText::new(
+                                        "Writing here may overwrite deleted files you are trying to rescue. Use another drive or USB stick if possible.",
+                                    )
+                                    .size(13.0)
+                                    .color(p.text_primary),
+                                );
+                            });
+                    }
+                }
+            });
+
+        // Bottom Acrylic Recovery Action Bar
+        egui::TopBottomPanel::bottom("bottom_bar")
+            .frame(
+                egui::Frame::new()
+                    .fill(p.glass_bar)
+                    .stroke(Stroke::new(1.0_f32, p.border_glass))
+                    .inner_margin(Margin::symmetric(18, 12)),
+            )
+            .exact_height(68.0)
+            .show(ctx, |ui| {
+                ui.horizontal_centered(|ui| {
+                    let selected_count = self.selected_ids.len();
+                    let selected_bytes: u64 = self
+                        .items
+                        .iter()
+                        .filter(|it| self.selected_ids.contains(&it.id))
+                        .map(|it| it.size_bytes)
+                        .sum();
+
+                    ui.label(
+                        RichText::new(format!(
+                            "Selected: {} item(s) ({})",
+                            selected_count,
+                            format_bytes(selected_bytes)
+                        ))
+                        .size(15.0)
+                        .strong()
+                        .color(p.text_primary),
+                    );
+
+                    if self.recovering {
+                        ui.add_space(12.0);
+                        if let Some(prog) = &self.recovery_progress {
+                            let frac = if prog.total_items > 0 {
+                                prog.current_index as f32 / prog.total_items as f32
+                            } else {
+                                0.0
+                            };
+                            ui.add(
+                                egui::ProgressBar::new(frac)
+                                    .desired_width(250.0)
+                                    .desired_height(20.0)
+                                    .text(format!(
+                                        "{}/{}: {}",
+                                        prog.current_index, prog.total_items, prog.current_name
+                                    ))
+                                    .animate(true),
+                            );
+                        }
+                        let cancel_rec_btn = egui::Button::new(
+                            RichText::new("Cancel Recovery").size(14.0).strong(),
+                        )
+                        .fill(p.glass_button)
+                        .stroke(Stroke::new(1.0_f32, p.border_glass))
+                        .corner_radius(8)
+                        .min_size(Vec2::new(136.0, 36.0));
+                        if ui.add(cancel_rec_btn).clicked() {
+                            self.cancel_flag.store(true, Ordering::Relaxed);
+                        }
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let can_recover = !busy && selected_count > 0 && self.output_dir.is_some();
+                        let rec_fill = if self.recovering {
+                            lerp_color(p.emerald, p.emerald_hover, pulse)
+                        } else {
+                            p.emerald
+                        };
+                        let btn = egui::Button::new(
+                            RichText::new(format!("Recover Selected ({selected_count})"))
+                                .size(15.0)
+                                .strong()
+                                .color(p.text_on_accent),
+                        )
+                        .fill(rec_fill)
+                        .stroke(Stroke::new(1.0_f32, p.emerald_hover))
+                        .corner_radius(10)
+                        .min_size(Vec2::new(214.0, 42.0));
+
+                        if ui.add_enabled(can_recover, btn).clicked() {
+                            self.start_recovery(ctx, false);
+                        }
+
+                        if self.last_summary.is_some() {
+                            if let Some(out) = &self.output_dir {
+                                ui.add_space(6.0);
+                                let open_btn = egui::Button::new(
+                                    RichText::new("Open Output Folder").size(14.0).strong(),
+                                )
+                                .fill(p.glass_button)
+                                .stroke(Stroke::new(1.0_f32, p.border_glass))
+                                .corner_radius(8)
+                                .min_size(Vec2::new(164.0, 38.0));
+                                if ui.add(open_btn).clicked() {
+                                    let _ = std::process::Command::new("explorer.exe").arg(out).spawn();
+                                }
+                            }
+                        }
+                    });
+                });
+            });
+
+        // Central Panel: Search, Filters, and Virtual-Scrolled File Table
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(Color32::TRANSPARENT)
+                    .inner_margin(Margin::same(16)),
+            )
+            .show(ctx, |ui| {
+                // Status Banner
+                if let Some((is_err, msg)) = &self.status_banner {
+                    let (fill, border_c, text_c) = if *is_err {
+                        (p.danger_bg, p.danger_border, p.danger)
+                    } else {
+                        (p.emerald_soft, p.emerald, p.emerald_hover)
+                    };
+                    egui::Frame::new()
+                        .fill(fill)
+                        .stroke(Stroke::new(1.2_f32, border_c))
+                        .corner_radius(10)
+                        .inner_margin(Margin::symmetric(14, 10))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(RichText::new(msg).size(14.5).strong().color(text_c));
+                        });
+                    ui.add_space(10.0);
+                }
+
+                // Filter & Search Glass Toolbar
+                egui::Frame::new()
+                    .fill(p.glass_card)
+                    .stroke(Stroke::new(1.0_f32, p.border_glass))
+                    .corner_radius(12)
+                    .inner_margin(Margin::symmetric(14, 10))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new("Search:")
+                                    .size(14.0)
+                                    .strong()
+                                    .color(p.text_secondary),
+                            );
+                            let search_edit = egui::TextEdit::singleline(&mut self.search_query)
+                                .hint_text("Filename or path...")
+                                .desired_width(240.0)
+                                .min_size(Vec2::new(240.0, 30.0));
+                            if ui.add(search_edit).changed() {
+                                self.filters_dirty = true;
+                            }
+
+                            ui.separator();
+                            for cat in [
+                                CategoryFilter::All,
+                                CategoryFilter::FilesOnly,
+                                CategoryFilter::FoldersOnly,
+                                CategoryFilter::Photos,
+                                CategoryFilter::Documents,
+                                CategoryFilter::Videos,
+                                CategoryFilter::Archives,
+                            ] {
+                                let selected = self.category_filter == cat;
+                                let anim = ctx.animate_bool_responsive(
+                                    egui::Id::new(("cat_filter", cat as u8)),
+                                    selected,
+                                );
+                                let fill = lerp_color(p.glass_button, p.accent, anim);
+                                let fg = lerp_color(p.text_secondary, p.text_on_accent, anim);
+                                let chip = egui::Button::new(
+                                    RichText::new(cat.label()).size(13.5).strong().color(fg),
+                                )
+                                .fill(fill)
+                                .stroke(Stroke::new(
+                                    1.0_f32,
+                                    if selected {
+                                        p.accent_hover
+                                    } else {
+                                        p.border_subtle
+                                    },
+                                ))
+                                .corner_radius(8)
+                                .min_size(Vec2::new(0.0, 30.0));
+                                if ui.add(chip).clicked() {
+                                    self.category_filter = cat;
+                                    self.filters_dirty = true;
+                                }
+                            }
+
+                            ui.separator();
+                            if ui
+                                .checkbox(
+                                    &mut self.good_health_only,
+                                    RichText::new("Good Health Only").size(14.0),
+                                )
+                                .changed()
+                            {
+                                self.filters_dirty = true;
+                            }
+                        });
+                    });
+
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("Showing {} item(s)", self.filtered_indices.len()))
+                            .size(13.5)
+                            .strong()
+                            .color(p.text_secondary),
+                    );
+                    ui.add_space(8.0);
+                    let sel_all_btn = egui::Button::new(
+                        RichText::new("Select All Visible").size(13.0).strong(),
+                    )
+                    .fill(p.glass_button)
+                    .stroke(Stroke::new(1.0_f32, p.border_glass))
+                    .corner_radius(7)
+                    .min_size(Vec2::new(132.0, 30.0));
+                    if ui.add(sel_all_btn).clicked() {
+                        for &idx in &self.filtered_indices {
+                            self.selected_ids.insert(self.items[idx].id);
+                        }
+                    }
+
+                    let clear_btn = egui::Button::new(
+                        RichText::new("Clear Selection").size(13.0).strong(),
+                    )
+                    .fill(p.glass_button)
+                    .stroke(Stroke::new(1.0_f32, p.border_glass))
+                    .corner_radius(7)
+                    .min_size(Vec2::new(124.0, 30.0));
+                    if ui.add(clear_btn).clicked() {
+                        self.selected_ids.clear();
+                    }
+                });
+                ui.add_space(10.0);
+
+                if self.items.is_empty() && !self.scanning {
+                    ui.centered_and_justified(|ui| {
+                        egui::Frame::new()
+                            .fill(p.glass_card)
+                            .stroke(Stroke::new(1.0_f32, p.border_glass))
+                            .corner_radius(16)
+                            .inner_margin(Margin::symmetric(32, 28))
+                            .show(ui, |ui| {
+                                ui.set_max_width(480.0);
+                                ui.vertical_centered(|ui| {
+                                    ui.label(
+                                        RichText::new("Ready to Rescue Deleted Files")
+                                            .size(20.0)
+                                            .strong()
+                                            .color(p.text_primary),
+                                    );
+                                    ui.add_space(8.0);
+                                    ui.label(
+                                        RichText::new(
+                                            "Select a drive or disk image on the left and click \"Scan for Deleted Files\".",
+                                        )
+                                        .size(14.5)
+                                        .color(p.text_secondary),
+                                    );
+                                    ui.add_space(14.0);
+                                    ui.label(
+                                        RichText::new(
+                                            "Tip: Always recover files to a different drive or USB stick when possible.",
+                                        )
+                                        .size(13.5)
+                                        .color(p.amber),
+                                    );
+                                });
+                            });
+                    });
+                    return;
+                }
+
+                // Frosted Glass Table Container
+                egui::Frame::new()
+                    .fill(p.glass_panel)
+                    .stroke(Stroke::new(1.0_f32, p.border_glass))
+                    .corner_radius(12)
+                    .inner_margin(Margin::same(0))
+                    .show(ui, |ui| {
+                        // Table Header
+                        egui::Frame::new()
+                            .fill(p.glass_table_header)
+                            .corner_radius(CornerRadius {
+                                nw: 12,
+                                ne: 12,
+                                sw: 0,
+                                se: 0,
+                            })
+                            .inner_margin(Margin::symmetric(12, 9))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.add_sized([30.0, 20.0], egui::Label::new(""));
+                                    ui.add_sized(
+                                        [58.0, 20.0],
+                                        egui::Label::new(
+                                            RichText::new("Type").size(13.5).strong().color(p.text_secondary),
+                                        ),
+                                    );
+                                    ui.add_sized(
+                                        [220.0, 20.0],
+                                        egui::Label::new(
+                                            RichText::new("Name").size(13.5).strong().color(p.text_secondary),
+                                        ),
+                                    );
+                                    ui.add_sized(
+                                        [96.0, 20.0],
+                                        egui::Label::new(
+                                            RichText::new("Size").size(13.5).strong().color(p.text_secondary),
+                                        ),
+                                    );
+                                    ui.add_sized(
+                                        [100.0, 20.0],
+                                        egui::Label::new(
+                                            RichText::new("Health").size(13.5).strong().color(p.text_secondary),
+                                        ),
+                                    );
+                                    ui.label(
+                                        RichText::new("Original Path")
+                                            .size(13.5)
+                                            .strong()
+                                            .color(p.text_secondary),
+                                    );
+                                });
+                            });
+
+                        // Virtual-scrolled Rows (handles 100k+ items smoothly)
+                        let row_height = 34.0;
+                        let total_rows = self.filtered_indices.len();
+                        let mut pending_toggle: Option<(usize, bool)> = None;
+
+                        egui::ScrollArea::vertical()
+                            .id_salt("results_table")
+                            .auto_shrink([false, false])
+                            .show_rows(ui, row_height, total_rows, |ui, row_range| {
+                                for row in row_range {
+                                    let item_idx = self.filtered_indices[row];
+                                    let item = &self.items[item_idx];
+                                    let mut checked = self.selected_ids.contains(&item.id);
+
+                                    let base_bg = if row % 2 == 0 {
+                                        p.glass_table_even
+                                    } else {
+                                        p.glass_table_odd
+                                    };
+
+                                    let row_id = ui.make_persistent_id(("row_hover", item.id));
+                                    let was_hovered = ui.ctx().memory(|m| {
+                                        m.data.get_temp::<bool>(row_id).unwrap_or(false)
+                                    });
+                                    let hover_t = ctx.animate_bool_responsive(row_id, was_hovered);
+                                    let bg = lerp_color(base_bg, p.glass_table_hover, hover_t);
+
+                                    let frame_resp = egui::Frame::new()
+                                        .fill(bg)
+                                        .inner_margin(Margin::symmetric(12, 4))
+                                        .show(ui, |ui| {
+                                            ui.set_min_height(row_height - 8.0);
+                                            ui.horizontal(|ui| {
+                                                if ui.checkbox(&mut checked, "").changed() {
+                                                    pending_toggle = Some((item_idx, checked));
+                                                }
+
+                                                let (kind_tag, kind_bg, kind_fg) = if item.is_dir {
+                                                    ("DIR", p.accent_soft, p.info)
+                                                } else {
+                                                    ("FILE", p.glass_button, p.text_secondary)
+                                                };
+                                                ui.allocate_ui(Vec2::new(58.0, 22.0), |ui| {
+                                                    pill_badge(ui, kind_tag, kind_bg, kind_fg);
+                                                });
+
+                                                ui.add_sized(
+                                                    [220.0, 22.0],
+                                                    egui::Label::new(
+                                                        RichText::new(&item.name)
+                                                            .size(14.0)
+                                                            .color(p.text_primary),
+                                                    )
+                                                    .truncate(),
+                                                );
+
+                                                let size_str = if item.is_dir {
+                                                    "—".to_string()
+                                                } else {
+                                                    format_bytes(item.size_bytes)
+                                                };
+                                                ui.add_sized(
+                                                    [96.0, 22.0],
+                                                    egui::Label::new(
+                                                        RichText::new(size_str)
+                                                            .size(13.5)
+                                                            .color(p.text_secondary),
+                                                    ),
+                                                );
+
+                                                let (health_bg, health_fg) = match item.health {
+                                                    RecoveryHealth::Good => {
+                                                        (p.emerald_soft, p.emerald_hover)
+                                                    }
+                                                    RecoveryHealth::PartiallyOverwritten => {
+                                                        (p.amber_bg, p.amber)
+                                                    }
+                                                    RecoveryHealth::Overwritten => {
+                                                        (p.danger_bg, p.danger)
+                                                    }
+                                                    RecoveryHealth::Unknown => {
+                                                        (p.glass_button, p.text_muted)
+                                                    }
+                                                };
+                                                ui.allocate_ui(Vec2::new(100.0, 22.0), |ui| {
+                                                    pill_badge(
+                                                        ui,
+                                                        item.health.label(),
+                                                        health_bg,
+                                                        health_fg,
+                                                    );
+                                                });
+
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(&item.path)
+                                                            .size(13.0)
+                                                            .color(p.text_muted),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                            });
+                                        })
+                                        .response;
+
+                                    let hovered_now = frame_resp.hovered();
+                                    ui.ctx().memory_mut(|m| m.data.insert_temp(row_id, hovered_now));
+                                }
+                            });
+
+                        if let Some((idx, checked)) = pending_toggle {
+                            self.toggle_item_selection(idx, checked);
+                        }
+                    });
+            });
+
+        // Prominent Warning Dialog when recovering onto the same drive being scanned
+        if self.show_same_drive_warning_dialog {
+            let mut proceed = false;
+            let mut close = false;
+
+            egui::Window::new("Same-Drive Recovery Warning")
+                .collapsible(false)
+                .resizable(false)
+                .frame(
+                    egui::Frame::new()
+                        .fill(p.glass_modal)
+                        .stroke(Stroke::new(1.5_f32, p.amber_border))
+                        .corner_radius(14)
+                        .inner_margin(Margin::same(20)),
+                )
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .fixed_size([500.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.add_space(4.0);
+                    egui::Frame::new()
+                        .fill(p.amber_bg)
+                        .stroke(Stroke::new(1.0_f32, p.amber_border))
+                        .corner_radius(10)
+                        .inner_margin(Margin::symmetric(14, 12))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(
+                                RichText::new(
+                                    "Warning: Your output folder is on the same drive you are scanning.",
+                                )
+                                .size(15.5)
+                                .strong()
+                                .color(p.amber),
+                            );
+                        });
+                    ui.add_space(12.0);
+                    ui.label(
+                        RichText::new(
+                            "Writing recovered files to the same drive can overwrite the deleted data you are trying to rescue. If you have a second drive or USB stick, using that is much safer.\n\nIf you only have one drive, you can still proceed, though some files may be overwritten.",
+                        )
+                        .size(14.5)
+                        .color(p.text_primary),
+                    );
+                    ui.add_space(18.0);
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let proceed_btn = egui::Button::new(
+                                RichText::new("Recover Anyway")
+                                    .size(14.5)
+                                    .strong()
+                                    .color(Color32::from_rgb(17, 24, 39)),
+                            )
+                            .fill(Color32::from_rgb(250, 204, 21))
+                            .corner_radius(8)
+                            .min_size(Vec2::new(150.0, 38.0));
+                            if ui.add(proceed_btn).clicked() {
+                                proceed = true;
+                                close = true;
+                            }
+
+                            ui.add_space(8.0);
+                            let cancel_btn = egui::Button::new(
+                                RichText::new("Cancel").size(14.5).strong(),
+                            )
+                            .fill(p.glass_button)
+                            .stroke(Stroke::new(1.0_f32, p.border_glass))
+                            .corner_radius(8)
+                            .min_size(Vec2::new(104.0, 38.0));
+                            if ui.add(cancel_btn).clicked() {
+                                close = true;
+                            }
+                        });
+                    });
+                });
+
+            if close {
+                self.show_same_drive_warning_dialog = false;
+            }
+            if proceed {
+                self.start_recovery(ctx, true);
+            }
+        }
+    }
+}
+
+fn step_header(ui: &mut egui::Ui, num: &str, title: &str, p: &Palette) {
+    ui.horizontal(|ui| {
+        egui::Frame::new()
+            .fill(p.accent_soft)
+            .stroke(Stroke::new(1.0_f32, p.border_accent))
+            .corner_radius(8)
+            .inner_margin(Margin::symmetric(8, 2))
+            .show(ui, |ui| {
+                ui.label(RichText::new(num).size(13.5).strong().color(p.accent));
+            });
+        ui.label(
+            RichText::new(title)
+                .size(16.0)
+                .strong()
+                .color(p.text_primary),
+        );
+    });
+}
+
+fn pill_badge(ui: &mut egui::Ui, text: &str, bg: Color32, fg: Color32) {
+    egui::Frame::new()
+        .fill(bg)
+        .corner_radius(6)
+        .inner_margin(Margin::symmetric(7, 2))
+        .show(ui, |ui| {
+            ui.label(RichText::new(text).size(12.0).strong().color(fg));
+        });
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    const TB: f64 = GB * 1024.0;
+    let b = bytes as f64;
+    if b >= TB {
+        format!("{:.2} TB", b / TB)
+    } else if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.2} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.1} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}

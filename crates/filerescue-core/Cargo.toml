@@ -1,0 +1,10 @@
+[package]
+name = "filerescue-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Core raw disk I/O, filesystem parsing, and file recovery engine for FileRescue."
+
+[dependencies]
+thiserror.workspace = true
+windows.workspace = true
