@@ -2,190 +2,98 @@
 
 # FileRescue
 
-![Alt text](https://github.com/Arghya-Banerjee/FileRescue/blob/7792b449e2ae83477492e7e78add21c9f7eee8f6/public/Github_Banner.png)
+![FileRescue project banner](public/Github_Banner.png)
 
-### Free, Open-Source Windows NTFS File Recovery — Built in Rust
+**Free, open-source NTFS file recovery for Windows.**
 
-[![Rust](https://img.shields.io/badge/Rust-2021_Edition-DEA584?style=for-the-badge&logo=rust&logoColor=white)](https://www.rust-lang.org/)
-[![Platform](https://img.shields.io/badge/Platform-Windows_10_%2F_11-0078D4?style=for-the-badge&logo=windows&logoColor=white)](#prerequisites)
-[![UI](https://img.shields.io/badge/GUI-egui_%2F_eframe_0.31-3B82F6?style=for-the-badge)](https://github.com/emilk/egui)
-[![License: MIT](https://img.shields.io/badge/License-MIT-10B981?style=for-the-badge)](LICENSE)
+Find deleted files, inspect the clues NTFS still holds, and recover the items you select.
 
-*Fast, non-destructive raw NTFS Master File Table (MFT) scanning and selective cluster recovery wrapped in a modern, translucent Acrylic Glass desktop interface.*
+[![Windows 10 and 11, x64](https://img.shields.io/badge/Windows-10_%2F_11_x64-1676D2?style=flat-square&logo=windows&logoColor=white)](#build-from-source)
+[![NTFS recovery](https://img.shields.io/badge/Filesystem-NTFS-455A73?style=flat-square)](#what-filerescue-supports)
+[![MIT license](https://img.shields.io/badge/License-MIT-16805C?style=flat-square)](LICENSE)
+
+[Recover a file](#recover-a-file) · [Build from source](#build-from-source) · [Roadmap](ROADMAP.md) · [Changelog](CHANGELOG.md)
 
 </div>
 
 ---
 
-## Overview
+> [!IMPORTANT]
+> **FileRescue 0.1.0 is an early preview.** The app estimates recoverability from NTFS allocation data. An output file can be incomplete or corrupt even when recovery reports success. Save to a separate physical drive and verify the recovered files. [Known recovery issues](AUDIT.md#release-blocking-findings)
 
-**FileRescue** is a native Windows desktop utility for discovering and recovering deleted files and folders from NTFS volumes and raw disk images (`.img`, `.raw`, `.bin`). Built with a clean separation between its low-level recovery engine (`filerescue-core`) and its hardware-accelerated GUI (`filerescue-ui`), FileRescue scans raw MFT records off the main thread, estimates file recoverability against the `$Bitmap` cluster allocation table, and safely restores selected items without modifying the source drive.
+<a name="overview"></a>
 
----
+## Find the file you need
 
-## Key Features
+- **Scan a drive or an image.** FileRescue reads the NTFS Master File Table in the background and reconstructs filenames and folder paths where the records survive.
+- **Browse the results.** Search by name or path, filter by file type or estimated health, and browse in System, Dark, or Light mode.
+- **Choose what to recover.** Select individual files or a folder and its discovered descendants. Keep the reconstructed folder structure if it helps you find the results later.
 
-| Feature | Description |
-| :--- | :--- |
-| **Raw NTFS MFT Scanning** | Parses NTFS boot sectors (`$MFT`, `$Bitmap`) and reconstructs deleted file/folder hierarchies and original paths. |
-| **Disk Image Support** | Scan physical Windows volumes (`\\.\X:`) or offline raw disk image files (`.img`, `.raw`, `.bin`). |
-| **Recoverability Health Check** | Checks cluster allocation status to classify items as **Good**, **Partial**, **Overwritten**, or **Unknown**. |
-| **SSD TRIM Awareness** | Queries Windows storage properties to warn when a drive has active TRIM (where deleted clusters may be zeroed). |
-| **Same-Drive Overwrite Guard** | Detects when the chosen output folder resides on the scanned source drive and displays prominent live + modal warnings. |
-| **Acrylic Glass UI & Themes** | Translucent frosted-glass panels over an atmospheric backdrop with smooth hover/selection animations and a **System / Dark / Light** theme switcher. |
-| **Virtual-Scrolled Results** | Handles 100,000+ discovered items smoothly with instant search, category filters (`Files`, `Folders`, `Photos`, `Docs`, `Videos`, `Archives`), and `Good Health Only` filtering. |
-| **Folder-Aware Selection** | Checking or unchecking a deleted folder automatically toggles all discovered items nested inside it. |
+## Recover a file
 
----
+1. **Choose a source.** Select a mounted NTFS volume or open a raw NTFS volume image. Use an offline copy where possible.
+2. **Scan and review.** Click **Scan for Deleted Files**, then search or filter the results and check the items you want. If you change sources, start a new scan before recovering.
+3. **Choose a destination.** Select a folder on a different physical drive. Click **Recover Selected**, then verify the outputs before relying on them.
 
-## Architecture
+> [!NOTE]
+> **Recovering from an SSD?** A deleted filename or path can survive after TRIM has made the original data unavailable. A **Good** label reflects the allocation check. Use the original file or a known checksum to verify an export when you have one. [Microsoft guidance on NTFS delete notifications](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/fsutil-behavior)
 
-FileRescue is organized as a two-crate Cargo workspace so the recovery engine remains cleanly decoupled from the UI layer and independently testable.
+## What FileRescue supports
+
+| Source or method | Early preview |
+| --- | --- |
+| **Mounted NTFS volumes** | Administrator privileges are required for raw volume access. |
+| **Raw NTFS volume images** | Open `.img`, `.raw`, or `.bin` files whose NTFS boot sector is at byte zero. Administrator privileges are unnecessary for this workflow. |
+| **Recovery method** | NTFS metadata discovery and selective extraction of resident and ordinary nonresident files. |
+| **Planned** | Whole-disk GPT and MBR images, deeper metadata search, and file carving. FAT32 is a future candidate. [Implementation roadmap](ROADMAP.md) |
+
+<details>
+<summary>How the health labels and destination warning work</summary>
+
+**Good**, **Partial**, **Overwritten**, and **Unknown** summarize the scanner's estimate from available cluster allocation data. The preview's storage warning uses a seek-penalty probe, and the destination warning compares drive letters. For the limits of those checks and the planned improvements, see the [audit](AUDIT.md#ntfs-parser-and-detection) and [engine roadmap](ROADMAP.md#functional-release-a--020--trustworthy-recovery).
+
+</details>
+
+## Build from source
+
+Use a Windows 10 or 11 x64 checkout with [stable Rust](https://rustup.rs/) for `x86_64-pc-windows-msvc` and Visual Studio Build Tools with **Desktop development with C++**. From the repository root, launch the desktop app with:
+
+```powershell
+cargo run --locked -p filerescue-ui
+```
+
+For a release build:
+
+```powershell
+cargo build --release --locked -p filerescue-ui
+```
+
+The executable is `target/release/filerescue-ui.exe`. To embed a manifest that requests Administrator privileges at launch, add `--features require-admin` to the build command.
+
+<details>
+<summary>Inside FileRescue</summary>
+
+The [core crate](crates/filerescue-core) handles raw volume and image reads, NTFS parsing, and recovery writes. The [desktop crate](crates/filerescue-ui) uses egui and eframe for the results view and runs scan and recovery jobs on worker threads.
 
 ```mermaid
 flowchart LR
-    subgraph UI["filerescue-ui (egui / eframe)"]
-        MAIN["main.rs\nApp State, Virtual Table,\nFilters & Modals"]
-        THEME["theme.rs\nAcrylic Glass Palette,\nBackdrop & Animations"]
-        MAIN --- THEME
-    end
-
-    subgraph WORKER["Background Worker Threads"]
-        SCAN["Scan Thread\nmpsc::Sender + AtomicBool"]
-        REC["Recovery Thread\nmpsc::Sender + AtomicBool"]
-    end
-
-    subgraph CORE["filerescue-core"]
-        IO["io.rs\nVolumeReader, ImageFileReader,\nDrive Enumeration & TRIM"]
-        NTFS["ntfs.rs\nBoot Sector, MFT Parser,\nDataRun & $Bitmap Health"]
-        RECOV["recovery.rs\nSafe Cluster Extraction &\nSame-Drive Validation"]
-        LIB["lib.rs\nPublic API & RescueError"]
-    end
-
-    OS["Windows Win32 Storage APIs\n& Raw Disk / .img Files"]
-
-    MAIN -->|"Start / Cancel"| WORKER
-    WORKER -->|"Progress & Results"| MAIN
-    SCAN --> NTFS
-    REC --> RECOV
-    NTFS --> IO
-    RECOV --> IO
-    IO --> OS
+    Source["NTFS volume or volume image"] --> Scan["Background NTFS scan"]
+    Scan --> Browse["Search and select results"]
+    Browse --> Extract["Background recovery"]
+    Source --> Extract
+    Extract --> Destination["Chosen output folder"]
 ```
 
-### How It Works
+For workspace tests and release checks, see [CONTRIBUTING.md](CONTRIBUTING.md).
 
-1. **Source Selection (`io.rs`)**: Enumerates mounted Windows drives via Win32 APIs (filesystem, free/total bytes, drive kind, and TRIM status) or opens a raw disk image via `ImageFileReader`.
-2. **Non-Blocking Scan (`ntfs.rs`)**: Spawns a background thread that reads the NTFS boot sector, walks MFT records, reconstructs parent-child paths, and checks data runs against `$Bitmap` to compute `RecoveryHealth`.
-3. **Filtering & Selection (`main.rs`)**: Results stream back over `std::sync::mpsc` and are indexed for instant search and category filtering inside a virtual-scrolled table.
-4. **Safe Recovery (`recovery.rs`)**: Validates the destination directory (`validate_output_dir` / `is_same_drive`), then reads resident or non-resident data runs and writes recovered files with optional directory-structure preservation.
+</details>
 
----
+## Help improve FileRescue
 
-## Folder Structure
+The [roadmap](ROADMAP.md) tracks recovery correctness and SSD behavior first, followed by the desktop redesign and quality-of-life work. You can read the [audit](AUDIT.md) for the technical findings or follow the [changelog](CHANGELOG.md) for delivered changes.
 
-```text
-FileRescue/
-├── Cargo.toml                              # Workspace manifest & shared dependencies
-├── Cargo.lock                              # Locked dependency versions
-├── README.md                               # Project documentation
-└── crates/
-    ├── filerescue-core/                    # Core raw I/O, NTFS parser & recovery engine
-    │   ├── Cargo.toml
-    │   ├── src/
-    │   │   ├── lib.rs                      # Public exports, DeletedFile, RecoveryHealth, RescueError
-    │   │   ├── io.rs                       # RawReader trait, VolumeReader, ImageFileReader, list_drives
-    │   │   ├── ntfs.rs                     # NtfsBootSector, scan_ntfs, MFT & $Bitmap parsing
-    │   │   └── recovery.rs                 # recover_items, validate_output_dir, is_same_drive
-    │   └── tests/
-    │       └── ntfs_recovery_tests.rs      # Integration tests for NTFS scanning & selective recovery
-    └── filerescue-ui/                      # Native Windows GUI (egui / eframe)
-        ├── Cargo.toml                      # UI crate manifest (optional `require-admin` feature)
-        ├── app.manifest                    # Windows UAC manifest requesting Administrator privileges
-        ├── build.rs                        # Embeds app.manifest when `require-admin` is enabled
-        └── src/
-            ├── main.rs                     # Application state, layout, controls & virtual table
-            └── theme.rs                    # Acrylic glass theme palette, backdrop & animations
-```
-
----
-
-## Visual Theme & Color Palette
-
-The UI uses a layered **Acrylic Glass** aesthetic with semantic color coding so warnings, health states, and primary actions remain immediately scannable in both **Dark** and **Light** modes:
-
-| Role | Dark Mode | Light Mode | Usage |
-| :--- | :--- | :--- | :--- |
-| **Backdrop Base** | `#0A0E17` | `#ECF2FA` | Deep atmospheric canvas behind translucent panels |
-| **Primary Accent** | `#3B82F6` | `#2563EB` | Active selections, `Scan for Deleted Files` CTA, badges |
-| **Recovery Emerald** | `#10B981` | `#059669` | `Recover Selected` CTA, `Good` health, success banners |
-| **Warning Amber** | `#FBBF24` | `#B45309` | SSD TRIM notice, Same-Drive live & modal warnings |
-| **Danger Rose** | `#F87171` | `#B91C1C` | `Overwritten` health status, error banners |
-
----
-
-## Getting Started
-
-### Prerequisites
-
-- **Windows 10 or Windows 11** (x64)
-- **[Rust Toolchain](https://rustup.rs/)** (Edition 2021, `stable-x86_64-pc-windows-msvc`)
-- **Visual Studio 2022 Build Tools** (or Visual Studio with the *Desktop development with C++* workload for `link.exe`)
-
-> [!IMPORTANT]
-> Reading raw physical volumes (`\\.\C:`, `\\.\D:`, etc.) on Windows requires **Administrator privileges**. Scanning offline `.img` / `.raw` / `.bin` disk images works without elevation.
-
-### Build & Run
-
-```powershell
-# 1. Clone the repository
-git clone https://github.com/your-org/FileRescue.git
-cd FileRescue
-
-# 2. Run the test suite
-cargo test --workspace
-
-# 3. Launch the GUI (development build)
-cargo run -p filerescue-ui
-
-# 4. Build an optimized release binary
-cargo build --release -p filerescue-ui
-
-# 5. Optional: Build with embedded UAC Administrator manifest
-cargo build --release -p filerescue-ui --features require-admin
-```
-
----
-
-## Safety & Recovery Best Practices
-
-- **Avoid writing to the source drive**: Saving recovered files onto the same drive you are scanning can overwrite the unallocated clusters of other deleted files. Always recover to a separate drive or USB stick when possible.
-- **Act quickly on SSDs**: Modern SSDs with TRIM enabled may erase unallocated blocks shortly after deletion.
-- **Use Disk Images for critical data**: If a drive is failing, create a raw `.img` backup first and scan the image file in FileRescue.
-
----
-
-## Contributing
-
-Contributions are warmly welcome! Whether you want to improve filesystem support, add unit tests, or refine the UI:
-
-1. **Fork** the repository and create a feature branch (`git checkout -b feat/your-feature`).
-2. **Keep core and UI decoupled**: Put filesystem/recovery logic in [`crates/filerescue-core`](crates/filerescue-core) and presentation logic in [`crates/filerescue-ui`](crates/filerescue-ui).
-3. **Verify everything builds & passes**:
-   ```powershell
-   cargo test --workspace
-   cargo clippy --workspace
-   ```
-4. **Open a Pull Request** describing what changed and how it was tested.
-
-### Great Areas to Contribute
-- Additional filesystem parsers (e.g., **exFAT**, **FAT32**) in `filerescue-core`
-- File-signature (header/footer) deep carving for damaged MFT records
-- File preview pane for images and text files before recovery
-- Automated UI/integration benchmarks
-
----
+If you hit a problem, a small reproducible example with synthetic data is especially useful. See the [contribution guide](CONTRIBUTING.md) or report sensitive issues through the [security policy](SECURITY.md).
 
 ## License
 
-Licensed under the [MIT License](Cargo.toml).
+[MIT](LICENSE).
