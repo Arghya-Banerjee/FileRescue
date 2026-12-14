@@ -1,0 +1,171 @@
+//! Binds discovered NTFS records to the source opened for their scan.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+
+use crate::io::{volume_guid, ImageIdentity};
+use crate::{
+    recover_items, scan_ntfs, DeletedFile, ImageFileReader, NtfsBootSector, RawReader,
+    RecoveryProgress, RecoverySummary, RescueError, Result, ScanProgress, ScanResult, VolumeReader,
+};
+
+/// User-selected location for a new scan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScanSource {
+    Drive(char),
+    Image(PathBuf),
+}
+
+enum OpenedSource {
+    Volume {
+        letter: char,
+        guid: String,
+        reader: VolumeReader,
+        boot_sector: Box<[u8; 512]>,
+    },
+    Image {
+        path: PathBuf,
+        identity: ImageIdentity,
+        reader: ImageFileReader,
+    },
+}
+
+impl OpenedSource {
+    fn reader(&self) -> &dyn RawReader {
+        match self {
+            Self::Volume { reader, .. } => reader,
+            Self::Image { reader, .. } => reader,
+        }
+    }
+
+    fn verify(&self) -> Result<()> {
+        let unchanged = match self {
+            Self::Volume {
+                letter,
+                guid,
+                reader,
+                boot_sector,
+            } => {
+                let current_guid = volume_guid(*letter).map_err(source_unavailable)?;
+                if current_guid != *guid {
+                    return Err(RescueError::SourceChanged(format!(
+                        "drive {letter}: now points to a different volume"
+                    )));
+                }
+                let mut current_boot = [0; 512];
+                reader
+                    .read_exact_at(0, &mut current_boot)
+                    .map_err(source_unavailable)?;
+                current_boot == **boot_sector
+            }
+            Self::Image { path, identity, .. } => {
+                // This handle is only used to check the directory entry. Recovery reads the
+                // original open file even if the path changes immediately after this check.
+                let current = ImageFileReader::open_pinned(path)
+                    .and_then(|reader| reader.identity())
+                    .map_err(source_unavailable)?;
+                current == *identity
+            }
+        };
+        if unchanged {
+            Ok(())
+        } else {
+            Err(RescueError::SourceChanged(
+                "the media identity has changed".into(),
+            ))
+        }
+    }
+}
+
+fn source_unavailable(error: RescueError) -> RescueError {
+    RescueError::SourceChanged(error.to_string())
+}
+
+/// Immutable scan results and the open, read-only source needed to recover them.
+pub struct ScanSession {
+    source: OpenedSource,
+    result: ScanResult,
+}
+
+impl ScanSession {
+    pub fn scan(
+        source: ScanSource,
+        cancel: &AtomicBool,
+        on_progress: impl FnMut(ScanProgress),
+    ) -> Result<Self> {
+        let (source, root_prefix) = match source {
+            ScanSource::Drive(letter) => {
+                let guid = volume_guid(letter)?;
+                let reader = VolumeReader::open_by_guid(&guid)?;
+                let mut boot_sector = Box::new([0; 512]);
+                reader.read_exact_at(0, boot_sector.as_mut())?;
+                (
+                    OpenedSource::Volume {
+                        letter,
+                        guid,
+                        reader,
+                        boot_sector,
+                    },
+                    format!("{letter}:\\"),
+                )
+            }
+            ScanSource::Image(path) => {
+                let path = std::path::absolute(path)?;
+                let reader = ImageFileReader::open_pinned(&path)?;
+                let identity = reader.identity()?;
+                (
+                    OpenedSource::Image { path, identity, reader },
+                    "IMG:\\".into(),
+                )
+            }
+        };
+        let result = scan_ntfs(source.reader(), &root_prefix, cancel, on_progress)?;
+        source.verify()?;
+        Ok(Self { source, result })
+    }
+
+    pub fn items(&self) -> &[DeletedFile] {
+        &self.result.deleted_items
+    }
+
+    pub fn boot(&self) -> &NtfsBootSector {
+        &self.result.boot
+    }
+
+    pub fn cancelled(&self) -> bool {
+        self.result.cancelled
+    }
+
+    pub fn source_letter(&self) -> Option<char> {
+        match &self.source {
+            OpenedSource::Volume { letter, .. } => Some(*letter),
+            OpenedSource::Image { .. } => None,
+        }
+    }
+
+    /// Resolve selections only against this session and verify the source before creating output.
+    pub fn recover(
+        &self,
+        selected_ids: &HashSet<u64>,
+        dest_dir: &Path,
+        preserve_structure: bool,
+        cancel: &AtomicBool,
+        on_progress: impl FnMut(RecoveryProgress),
+    ) -> Result<RecoverySummary> {
+        self.source.verify()?;
+        let items: Vec<_> = self
+            .items()
+            .iter()
+            .filter(|item| selected_ids.contains(&item.id))
+            .collect();
+        recover_items(
+            self.source.reader(),
+            &items,
+            dest_dir,
+            preserve_structure,
+            cancel,
+            on_progress,
+        )
+    }
+}

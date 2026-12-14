@@ -6,12 +6,14 @@
 pub mod io;
 pub mod ntfs;
 pub mod recovery;
+mod session;
 
 pub use io::{list_drives, DriveInfo, DriveKind, ImageFileReader, RawReader, VolumeReader};
 pub use ntfs::{scan_ntfs, DataRun, DataSource, NtfsBootSector, ScanProgress, ScanResult};
 pub use recovery::{
     is_same_drive, recover_items, validate_output_dir, RecoveryProgress, RecoverySummary,
 };
+pub use session::{ScanSession, ScanSource};
 
 use thiserror::Error;
 
@@ -26,6 +28,9 @@ pub enum RescueError {
 
     #[error("Unsupported or invalid filesystem: {0}")]
     InvalidFilesystem(String),
+
+    #[error("Cannot verify the scanned source: {0}. Restore the source or scan again.")]
+    SourceChanged(String),
 
     #[error("Invalid recovery destination: {0}")]
     InvalidDestination(String),

@@ -25,7 +25,7 @@ The normal test checks all six candidates and recovers only records 26 and 27. I
 | `big_photo.bin` | `4b81efbd205e7fb4e42bc0d72d9d7413642298735289d35a74c1755883bcc45c` |
 | `secret_plan.txt` (fixture payload) | `eaeb93219f2e28b2d80a2f34bab576f4888dec93335b8b3b27e882224395d82a` |
 
-## Before committing FR-001
+## Baseline checks and remaining regressions
 
 Run these commands in PowerShell at the repository root on the Windows build machine.
 
@@ -35,7 +35,7 @@ Run these commands in PowerShell at the repository root on the Windows build mac
 cargo test --workspace --locked
 ```
 
-The `ntfs_recovery_tests` suite should report **4 passed, 0 failed, 7 ignored**. The regular cases cover same-drive validation, the scan and byte-for-byte recovery baseline, preservation of an existing destination file, and the test reader's injected errors. The seven ignored cases are the six known defects below and an optional hardware enumeration test.
+With FR-002 applied, the `ntfs_recovery_tests` suite should report **6 passed, 0 failed, 6 ignored**. The ignored cases are the five known defects below and an optional hardware enumeration test.
 
 To see the quick-scan counts printed by the baseline test:
 
@@ -51,16 +51,17 @@ Expect `0.1.0 quick-scan baseline: 32 records visited, 6 candidates`. This basel
 cargo test --locked -p filerescue-core --test ntfs_recovery_tests pending_ -- --ignored --test-threads=1
 ```
 
-At FR-001 this command is expected to report **six failed tests** and exit nonzero. It builds the same tests as the normal suite but enables only the six named regressions. Confirm each failure reaches its expected assertion. A build error or a fixture setup error is a separate problem to resolve before committing.
+With FR-002 applied, this opt-in command is expected to report **five failed tests** and exit nonzero. It enables only the five remaining known defects. Confirm each failure reaches its expected assertion. A build error or a fixture setup error is a separate problem to resolve before committing.
 
 | Regression | Expected baseline failure | Intended fix |
 | --- | --- | --- |
-| `pending_replaced_source_is_rejected` | An image scanned from one file is replaced at the same path. Recovery reports success using the replacement's bytes. | FR-002 |
 | `pending_short_mapping_is_not_exported_as_complete` | A 9,000-byte stream with only one mapped cluster is reported recovered. The missing 4,904-byte tail becomes zeros. | FR-004 |
 | `pending_torn_record_is_not_trusted` | Record 26 still appears after deliberately changing its first sector's update-sequence trailer. The other fixture records are intact. | FR-004 |
 | `pending_collision_limit_preserves_existing_output` | With the original name and all 9,999 numbered alternatives occupied, recovery truncates the original scratch file. This case creates 10,000 small files and may take longer. | FR-005 |
 | `pending_interrupted_export_keeps_final_path_absent` | An injected source read error at the second 1 MiB write leaves the first 1 MiB visible under the final filename. | FR-006 |
 | `pending_cancel_during_only_file_stops_before_publish` | After the first successful read requests cancellation, the writer completes the only file and the summary omits cancellation. | FR-007 |
+
+The image replacement regression now runs in the normal suite. See the FR-002 checks below.
 
 The interrupted-output case injects an unreadable source range after a successful output chunk. Destination write faults such as disk-full still need dedicated coverage during FR-006. Replace the ignore marker on each pending test when its fix passes on Windows.
 
@@ -80,3 +81,24 @@ Get-FileHash -Algorithm SHA256 -LiteralPath .\target\release\FileRescue.exe
 Launch the copied executable as a standard user and confirm the main window opens. If you have a disposable raw NTFS volume image, load it, scan it, and recover a known file to a separate folder. Compare the recovered data with the known original. Use the synthetic test suite above to reproduce the intentional failures.
 
 A clean Windows x64 VM can verify whether the built executable needs the Visual C++ Redistributable. Keep that packaging check separate from the automated fixture results and record any validation still pending in the roadmap.
+
+## Before committing FR-002
+
+On Windows x64 with the MSVC Rust toolchain, run these commands in PowerShell from the repository root. Run the tests and builds before the manual checks.
+
+```powershell
+.\check-files.bat
+cargo test --workspace --locked
+cargo build --locked -p filerescue-ui
+cargo build --locked -p filerescue-ui --features require-admin --target-dir target\require-admin
+```
+
+Expect all four commands to exit successfully. In `ntfs_recovery_tests`, check that `test_replaced_source_is_rejected` and `test_recovery_keeps_open_reader_if_path_changes_after_validation` both pass. The first checks that a replacement at the original path is refused before any output is created and can be recovered after a new scan. The second changes the path after validation and compares the recovered nonresident bytes with the original payload.
+
+Use two disposable raw NTFS volume images (A and B) with distinct known deleted files and two disposable mounted NTFS volumes. Recover to an empty folder on a separate volume for each case.
+
+1. **Change the selected image.** Launch `.\target\debug\filerescue-ui.exe` and scan image A. Check an item, then use **Load Disk Image (.img)...** to select B. Verify A's rows and selection clear immediately and recovery is disabled. Scan B and verify that its own checked file recovers with the expected bytes.
+2. **Replace the image at its existing path.** Scan a scratch copy of A and check an item. Leave FileRescue open. In PowerShell, use `Move-Item -LiteralPath .\media.img -Destination .\original.img` to rename the scanned copy, then `Copy-Item -LiteralPath .\B.img -Destination .\media.img` to replace it. Keep the selected source unchanged in FileRescue. Attempt recovery and verify the source error appears and the destination stays empty. Scan again and verify B's own results appear.
+3. **Reassign a drive letter.** Launch `.\target\require-admin\debug\filerescue-ui.exe` and approve the Administrator prompt. In Disk Management, assign the two disposable NTFS volumes letters `R:` and `S:` if available. Scan `R:`, check a recoverable item and leave FileRescue open. In Disk Management, use **Change Drive Letter and Paths** to move the original `R:` to a spare letter, then move `S:` to `R:`. Attempt recovery without changing the selected source or scanning again. Verify that recovery reports the source changed and the destination stays empty. Scan `R:` again and verify the results belong to the second volume. Restore the test drive letters after closing FileRescue.
+
+Record the Windows version, test results and the outcomes of the three manual checks in the FR-002 roadmap entry.
