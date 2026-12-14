@@ -73,6 +73,10 @@ fn extract_drive_letter(path: &Path) -> Option<char> {
 }
 
 /// Recovers the selected deleted files/folders into `dest_dir`.
+///
+/// Low-level writer for callers that already guarantee that `items` came from
+/// `reader`. Use [ScanSession::recover](crate::ScanSession::recover) for images
+/// and live volumes to verify the source before writing.
 pub fn recover_items<F>(
     reader: &dyn RawReader,
     items: &[&DeletedFile],

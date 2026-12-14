@@ -11,9 +11,8 @@ use std::time::Instant;
 
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
 use filerescue_core::{
-    is_same_drive, list_drives, recover_items, scan_ntfs, validate_output_dir, DeletedFile,
-    DriveInfo, ImageFileReader, RawReader, RecoveryHealth, RecoveryProgress, RecoverySummary,
-    RescueError, ScanProgress, VolumeReader,
+    is_same_drive, list_drives, validate_output_dir, DeletedFile, DriveInfo, RecoveryHealth,
+    RecoveryProgress, RecoverySummary, RescueError, ScanProgress, ScanSession, ScanSource,
 };
 use theme::{
     apply_theme_visuals, configure_typography_and_spacing, lerp_color, paint_acrylic_backdrop,
@@ -89,18 +88,16 @@ fn has_ext(name: &str, exts: &[&str]) -> bool {
     exts.iter().any(|e| ext.eq_ignore_ascii_case(e))
 }
 
-#[derive(Debug, Clone)]
-enum ScanSource {
-    Drive(char),
-    Image(PathBuf),
+struct RecoveryRequest {
+    session: Arc<ScanSession>,
+    selected_ids: HashSet<u64>,
+    dest_dir: PathBuf,
+    preserve_structure: bool,
 }
 
 enum WorkerEvent {
     ScanProgress(ScanProgress),
-    ScanFinished {
-        items: Vec<DeletedFile>,
-        cancelled: bool,
-    },
+    ScanFinished(ScanSession),
     ScanFailed(String),
     RecoveryProgress(RecoveryProgress),
     RecoveryFinished(RecoverySummary),
@@ -117,7 +114,7 @@ struct FileRescueApp {
     // Scan state
     scanning: bool,
     scan_progress: Option<ScanProgress>,
-    items: Vec<DeletedFile>,
+    session: Option<Arc<ScanSession>>,
     selected_ids: HashSet<u64>,
 
     // Filters
@@ -136,7 +133,7 @@ struct FileRescueApp {
 
     // Status / errors
     status_banner: Option<(bool, String)>, // (is_error, message)
-    show_same_drive_warning_dialog: bool,
+    pending_recovery: Option<RecoveryRequest>,
 
     // Background channel & cancellation
     cancel_flag: Arc<AtomicBool>,
@@ -155,7 +152,7 @@ impl FileRescueApp {
             preserve_structure: true,
             scanning: false,
             scan_progress: None,
-            items: Vec::new(),
+            session: None,
             selected_ids: HashSet::new(),
             search_query: String::new(),
             category_filter: CategoryFilter::All,
@@ -168,7 +165,7 @@ impl FileRescueApp {
             recovery_total_bytes: 0,
             last_summary: None,
             status_banner: None,
-            show_same_drive_warning_dialog: false,
+            pending_recovery: None,
             cancel_flag: Arc::new(AtomicBool::new(false)),
             rx: None,
         }
@@ -176,6 +173,24 @@ impl FileRescueApp {
 
     fn refresh_drives(&mut self) {
         self.drives = list_drives();
+    }
+
+    fn select_source(&mut self, source: ScanSource) {
+        if self.selected_source.as_ref() != Some(&source) {
+            self.selected_source = Some(source);
+            self.clear_scan();
+        }
+    }
+
+    fn clear_scan(&mut self) {
+        self.session = None;
+        self.scan_progress = None;
+        self.selected_ids.clear();
+        self.filtered_indices.clear();
+        self.filters_dirty = true;
+        self.pending_recovery = None;
+        self.last_summary = None;
+        self.status_banner = None;
     }
 
     fn rebuild_filter_if_needed(&mut self) {
@@ -186,7 +201,10 @@ impl FileRescueApp {
         let query = self.search_query.trim().to_ascii_lowercase();
         self.filtered_indices.clear();
 
-        for (idx, item) in self.items.iter().enumerate() {
+        let Some(session) = &self.session else {
+            return;
+        };
+        for (idx, item) in session.items().iter().enumerate() {
             if !self.category_filter.matches(item) {
                 continue;
             }
@@ -203,27 +221,14 @@ impl FileRescueApp {
         }
     }
 
-    fn open_reader_for_source(source: &ScanSource) -> filerescue_core::Result<Arc<dyn RawReader>> {
-        match source {
-            ScanSource::Drive(letter) => Ok(Arc::new(VolumeReader::open(*letter)?)),
-            ScanSource::Image(path) => Ok(Arc::new(ImageFileReader::open(path)?)),
-        }
-    }
-
     fn start_scan(&mut self, ctx: &egui::Context) {
         let Some(source) = self.selected_source.clone() else {
             self.status_banner = Some((true, "Please select a drive or disk image first.".into()));
             return;
         };
 
+        self.clear_scan();
         self.scanning = true;
-        self.scan_progress = None;
-        self.items.clear();
-        self.selected_ids.clear();
-        self.filtered_indices.clear();
-        self.filters_dirty = true;
-        self.last_summary = None;
-        self.status_banner = None;
 
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel_flag = cancel.clone();
@@ -232,86 +237,82 @@ impl FileRescueApp {
         let ctx_clone = ctx.clone();
 
         thread::spawn(move || {
-            let root_prefix = match &source {
-                ScanSource::Drive(letter) => format!("{letter}:\\"),
-                ScanSource::Image(_) => "IMG:\\".to_string(),
-            };
-
-            let reader = match Self::open_reader_for_source(&source) {
-                Ok(r) => r,
-                Err(RescueError::AccessDenied) => {
-                    let _ = tx.send(WorkerEvent::ScanFailed(
-                        "Access denied. Please restart FileRescue as Administrator to read raw drives.".into(),
-                    ));
-                    ctx_clone.request_repaint();
-                    return;
-                }
-                Err(e) => {
-                    let _ = tx.send(WorkerEvent::ScanFailed(e.to_string()));
-                    ctx_clone.request_repaint();
-                    return;
-                }
-            };
-
-            match scan_ntfs(reader.as_ref(), &root_prefix, &cancel, |progress| {
+            let event = match ScanSession::scan(source, &cancel, |progress| {
                 let _ = tx.send(WorkerEvent::ScanProgress(progress));
                 ctx_clone.request_repaint();
             }) {
-                Ok(res) => {
-                    let _ = tx.send(WorkerEvent::ScanFinished {
-                        items: res.deleted_items,
-                        cancelled: res.cancelled,
-                    });
-                }
-                Err(e) => {
-                    let _ = tx.send(WorkerEvent::ScanFailed(e.to_string()));
-                }
-            }
+                Ok(session) => WorkerEvent::ScanFinished(session),
+                Err(RescueError::AccessDenied) => WorkerEvent::ScanFailed(
+                    "Access denied. Please restart FileRescue as Administrator to read raw drives."
+                        .into(),
+                ),
+                Err(e) => WorkerEvent::ScanFailed(e.to_string()),
+            };
+            let _ = tx.send(event);
             ctx_clone.request_repaint();
         });
     }
 
-    fn start_recovery(&mut self, ctx: &egui::Context, allow_same_drive: bool) {
-        let Some(source) = self.selected_source.clone() else {
+    fn start_recovery(&mut self, ctx: &egui::Context) {
+        if self.scanning || self.recovering || self.pending_recovery.is_some() {
+            return;
+        }
+        let Some(session) = self.session.clone() else {
             return;
         };
         let Some(dest_dir) = self.output_dir.clone() else {
             self.status_banner = Some((true, "Please choose an output folder first.".into()));
             return;
         };
-
-        let source_letter = match source {
-            ScanSource::Drive(letter) => Some(letter),
-            ScanSource::Image(_) => None,
-        };
-
-        if !allow_same_drive && is_same_drive(source_letter, &dest_dir) {
-            self.show_same_drive_warning_dialog = true;
-            return;
-        }
-
-        if let Err(e) = validate_output_dir(source_letter, &dest_dir, allow_same_drive) {
-            self.status_banner = Some((true, e.to_string()));
-            return;
-        }
-
-        let selected_items: Vec<DeletedFile> = self
-            .items
-            .iter()
-            .filter(|it| self.selected_ids.contains(&it.id))
-            .cloned()
-            .collect();
-
-        if selected_items.is_empty() {
+        if self.selected_ids.is_empty() {
             self.status_banner =
                 Some((true, "No files or folders are checked for recovery.".into()));
+            return;
+        }
+
+        let same_drive = is_same_drive(session.source_letter(), &dest_dir);
+        let request = RecoveryRequest {
+            session,
+            selected_ids: self.selected_ids.clone(),
+            dest_dir,
+            preserve_structure: self.preserve_structure,
+        };
+        if same_drive {
+            self.pending_recovery = Some(request);
+        } else {
+            self.run_recovery(ctx, request, false);
+        }
+    }
+
+    fn run_recovery(
+        &mut self,
+        ctx: &egui::Context,
+        request: RecoveryRequest,
+        allow_same_drive: bool,
+    ) {
+        if self.scanning || self.recovering {
+            return;
+        }
+        let RecoveryRequest {
+            session,
+            selected_ids,
+            dest_dir,
+            preserve_structure,
+        } = request;
+        if let Err(e) = validate_output_dir(session.source_letter(), &dest_dir, allow_same_drive) {
+            self.status_banner = Some((true, e.to_string()));
             return;
         }
 
         self.recovering = true;
         self.recovery_progress = None;
         self.recovery_started_at = Some(Instant::now());
-        self.recovery_total_bytes = selected_items.iter().map(|it| it.size_bytes).sum();
+        self.recovery_total_bytes = session
+            .items()
+            .iter()
+            .filter(|item| selected_ids.contains(&item.id))
+            .map(|item| item.size_bytes)
+            .sum();
         self.last_summary = None;
         self.status_banner = None;
 
@@ -319,31 +320,23 @@ impl FileRescueApp {
         self.cancel_flag = cancel.clone();
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
-        let preserve = self.preserve_structure;
         let ctx_clone = ctx.clone();
 
         thread::spawn(move || {
-            let reader = match Self::open_reader_for_source(&source) {
-                Ok(r) => r,
-                Err(e) => {
-                    let _ = tx.send(WorkerEvent::RecoveryFailed(e.to_string()));
+            let event = match session.recover(
+                &selected_ids,
+                &dest_dir,
+                preserve_structure,
+                &cancel,
+                |progress| {
+                    let _ = tx.send(WorkerEvent::RecoveryProgress(progress));
                     ctx_clone.request_repaint();
-                    return;
-                }
+                },
+            ) {
+                Ok(summary) => WorkerEvent::RecoveryFinished(summary),
+                Err(e) => WorkerEvent::RecoveryFailed(e.to_string()),
             };
-
-            let refs: Vec<&DeletedFile> = selected_items.iter().collect();
-            match recover_items(reader.as_ref(), &refs, &dest_dir, preserve, &cancel, |p| {
-                let _ = tx.send(WorkerEvent::RecoveryProgress(p));
-                ctx_clone.request_repaint();
-            }) {
-                Ok(summary) => {
-                    let _ = tx.send(WorkerEvent::RecoveryFinished(summary));
-                }
-                Err(e) => {
-                    let _ = tx.send(WorkerEvent::RecoveryFailed(e.to_string()));
-                }
-            }
+            let _ = tx.send(event);
             ctx_clone.request_repaint();
         });
     }
@@ -358,10 +351,11 @@ impl FileRescueApp {
                 WorkerEvent::ScanProgress(p) => {
                     self.scan_progress = Some(p);
                 }
-                WorkerEvent::ScanFinished { items, cancelled } => {
+                WorkerEvent::ScanFinished(session) => {
                     self.scanning = false;
-                    let count = items.len();
-                    self.items = items;
+                    let count = session.items().len();
+                    let cancelled = session.cancelled();
+                    self.session = Some(Arc::new(session));
                     self.filters_dirty = true;
                     finished = true;
                     self.status_banner = Some((
@@ -414,7 +408,10 @@ impl FileRescueApp {
     }
 
     fn toggle_item_selection(&mut self, item_idx: usize, checked: bool) {
-        let item = &self.items[item_idx];
+        let Some(session) = &self.session else {
+            return;
+        };
+        let item = &session.items()[item_idx];
         let id = item.id;
         let is_dir = item.is_dir;
         let folder_prefix = if is_dir {
@@ -432,7 +429,7 @@ impl FileRescueApp {
         // Checking or unchecking a folder also checks/unchecks all discovered items inside it.
         if let Some(prefix) = folder_prefix {
             let prefix_lower = prefix.to_ascii_lowercase();
-            for other in &self.items {
+            for other in session.items() {
                 if other.path.to_ascii_lowercase().starts_with(&prefix_lower) {
                     if checked {
                         self.selected_ids.insert(other.id);
@@ -566,6 +563,7 @@ impl eframe::App for FileRescueApp {
                 step_header(ui, "1", "Select Source Drive", &p);
                 ui.add_space(8.0);
 
+                let mut clicked_drive = None;
                 egui::ScrollArea::vertical()
                     .id_salt("drive_list_scroll")
                     .max_height(268.0)
@@ -661,11 +659,14 @@ impl eframe::App for FileRescueApp {
                             let hovered_now = click_resp.hovered();
                             ui.ctx().memory_mut(|m| m.data.insert_temp(hover_id, hovered_now));
                             if !busy && click_resp.clicked() {
-                                self.selected_source = Some(ScanSource::Drive(drive.letter));
+                                clicked_drive = Some(drive.letter);
                             }
                             ui.add_space(6.0);
                         }
                     });
+                if let Some(letter) = clicked_drive {
+                    self.select_source(ScanSource::Drive(letter));
+                }
 
                 ui.add_space(4.0);
                 let img_btn = egui::Button::new(
@@ -683,7 +684,7 @@ impl eframe::App for FileRescueApp {
                         .add_filter("Raw Disk Image", &["img", "raw", "bin"])
                         .pick_file()
                     {
-                        self.selected_source = Some(ScanSource::Image(path));
+                        self.select_source(ScanSource::Image(path));
                     }
                 }
 
@@ -880,8 +881,10 @@ impl eframe::App for FileRescueApp {
                 ui.horizontal_centered(|ui| {
                     let selected_count = self.selected_ids.len();
                     let selected_bytes: u64 = self
-                        .items
-                        .iter()
+                        .session
+                        .as_deref()
+                        .into_iter()
+                        .flat_map(ScanSession::items)
                         .filter(|it| self.selected_ids.contains(&it.id))
                         .map(|it| it.size_bytes)
                         .sum();
@@ -920,7 +923,7 @@ impl eframe::App for FileRescueApp {
                         .min_size(Vec2::new(214.0, 42.0));
 
                         if ui.add_enabled(can_recover, btn).clicked() {
-                            self.start_recovery(ctx, false);
+                            self.start_recovery(ctx);
                         }
 
                         if self.last_summary.is_some() {
@@ -1164,8 +1167,10 @@ impl eframe::App for FileRescueApp {
                     .corner_radius(8)
                     .min_size(Vec2::new(132.0, 30.0));
                     if ui.add(sel_all_btn).clicked() {
-                        for &idx in &self.filtered_indices {
-                            self.selected_ids.insert(self.items[idx].id);
+                        if let Some(session) = &self.session {
+                            self.selected_ids.extend(
+                                self.filtered_indices.iter().map(|&idx| session.items()[idx].id),
+                            );
                         }
                     }
 
@@ -1185,7 +1190,9 @@ impl eframe::App for FileRescueApp {
                 });
                 ui.add_space(10.0);
 
-                if self.items.is_empty() && !self.scanning {
+                let session = self.session.clone();
+                let items = session.as_deref().map_or(&[][..], ScanSession::items);
+                if items.is_empty() && !self.scanning {
                     ui.centered_and_justified(|ui| {
                         egui::Frame::new()
                             .fill(p.glass_card)
@@ -1298,7 +1305,7 @@ impl eframe::App for FileRescueApp {
                             .show_rows(ui, row_height, total_rows, |ui, row_range| {
                                 for row in row_range {
                                     let item_idx = self.filtered_indices[row];
-                                    let item = &self.items[item_idx];
+                                    let item = &items[item_idx];
                                     let mut checked = self.selected_ids.contains(&item.id);
 
                                     let base_bg = if row % 2 == 0 {
@@ -1404,7 +1411,7 @@ impl eframe::App for FileRescueApp {
             });
 
         // Prominent Warning Dialog when recovering onto the same drive being scanned
-        if self.show_same_drive_warning_dialog {
+        if self.pending_recovery.is_some() {
             let mut proceed = false;
             let mut close = false;
 
@@ -1481,11 +1488,11 @@ impl eframe::App for FileRescueApp {
                     });
                 });
 
-            if close {
-                self.show_same_drive_warning_dialog = false;
-            }
-            if proceed {
-                self.start_recovery(ctx, true);
+            if close || proceed {
+                let request = self.pending_recovery.take();
+                if let (true, Some(request)) = (proceed, request) {
+                    self.run_recovery(ctx, request, true);
+                }
             }
         }
     }

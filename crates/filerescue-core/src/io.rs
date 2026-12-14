@@ -1,15 +1,17 @@
 //! Raw Windows drive/volume I/O, sector-aligned reads, and drive enumeration.
 
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
+use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
 use std::path::Path;
 use std::sync::Mutex;
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, HANDLE, INVALID_HANDLE_VALUE};
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW,
-    ReadFile, SetFilePointerEx, FILE_ATTRIBUTE_NORMAL, FILE_BEGIN, FILE_SHARE_READ,
+    CreateFileW, FileIdInfo, GetDiskFreeSpaceExW, GetDriveTypeW, GetFileInformationByHandleEx, GetLogicalDrives,
+    GetVolumeInformationW, GetVolumeNameForVolumeMountPointW, ReadFile, SetFilePointerEx,
+    FILE_ATTRIBUTE_NORMAL, FILE_BEGIN, FILE_ID_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ,
     FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows::Win32::System::Ioctl::{
@@ -161,8 +163,19 @@ fn utf16_z_to_string(buf: &[u16]) -> String {
 }
 
 fn open_raw_volume_handle(letter: char) -> Result<HANDLE> {
-    let path = format!("\\\\.\\{letter}:\0");
-    let wide: Vec<u16> = path.encode_utf16().collect();
+    open_volume_handle(&format!("\\\\.\\{letter}:"))
+}
+
+pub(crate) fn volume_guid(letter: char) -> Result<String> {
+    let root: Vec<u16> = format!("{letter}:\\\0").encode_utf16().collect();
+    let mut guid = [0u16; 64];
+    unsafe { GetVolumeNameForVolumeMountPointW(PCWSTR(root.as_ptr()), &mut guid) }
+        .map_err(|_| std::io::Error::last_os_error())?;
+    Ok(utf16_z_to_string(&guid))
+}
+
+fn open_volume_handle(path: &str) -> Result<HANDLE> {
+    let wide: Vec<u16> = path.encode_utf16().chain([0]).collect();
     // GENERIC_READ = 0x80000000
     let handle = unsafe {
         CreateFileW(
@@ -259,13 +272,22 @@ impl Drop for VolumeReader {
 impl VolumeReader {
     /// Opens a Windows volume in read-only mode (requires Administrator privileges).
     pub fn open(letter: char) -> Result<Self> {
-        let handle = open_raw_volume_handle(letter)?;
+        Ok(Self::from_handle(open_raw_volume_handle(letter)?))
+    }
+
+    pub(crate) fn open_by_guid(guid: &str) -> Result<Self> {
+        // CreateFile opens the volume itself when the GUID path has no trailing backslash.
+        let handle = open_volume_handle(guid.trim_end_matches('\\'))?;
+        Ok(Self::from_handle(handle))
+    }
+
+    fn from_handle(handle: HANDLE) -> Self {
         let (sector_size, total_size) = query_geometry(handle).unwrap_or((512, None));
-        Ok(Self {
+        Self {
             handle: Mutex::new(handle),
             sector_size: sector_size.max(512),
             total_size,
-        })
+        }
     }
 
     fn read_aligned_block(&self, aligned_offset: u64, buf: &mut [u8]) -> Result<()> {
@@ -396,14 +418,58 @@ pub struct ImageFileReader {
     total_size: u64,
 }
 
+#[derive(PartialEq, Eq)]
+pub(crate) struct ImageIdentity {
+    volume_serial: u64,
+    file_id: [u8; 16],
+    len: u64,
+}
+
 impl ImageFileReader {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let file = File::open(path)?;
+        Self::from_file(File::open(path)?)
+    }
+
+    pub(crate) fn open_pinned(path: &Path) -> Result<Self> {
+        // Allow rename and replacement so they can be detected, but prevent in-place writes.
+        let file = OpenOptions::new()
+            .read(true)
+            .share_mode((FILE_SHARE_READ | FILE_SHARE_DELETE).0)
+            .open(path)?;
+        Self::from_file(file)
+    }
+
+    fn from_file(file: File) -> Result<Self> {
         let total_size = file.metadata()?.len();
         Ok(Self {
             file: Mutex::new(file),
             sector_size: 512,
             total_size,
+        })
+    }
+
+    pub(crate) fn identity(&self) -> Result<ImageIdentity> {
+        let file = self
+            .file
+            .lock()
+            .map_err(|_| std::io::Error::other("Image file lock poisoned"))?;
+        let mut info = FILE_ID_INFO::default();
+        unsafe {
+            GetFileInformationByHandleEx(
+                HANDLE(file.as_raw_handle()),
+                FileIdInfo,
+                (&mut info as *mut FILE_ID_INFO).cast(),
+                std::mem::size_of::<FILE_ID_INFO>() as u32,
+            )
+        }
+        .map_err(|_| std::io::Error::last_os_error())?;
+        if info.FileId.Identifier == [0; 16] {
+            return Err(std::io::Error::other("The image filesystem returned no file ID").into());
+        }
+        Ok(ImageIdentity {
+            volume_serial: info.VolumeSerialNumber,
+            file_id: info.FileId.Identifier,
+            len: self.total_size,
         })
     }
 }

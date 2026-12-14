@@ -1,5 +1,6 @@
 mod support;
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -7,6 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use filerescue_core::{
     is_same_drive, list_drives, recover_items, scan_ntfs, validate_output_dir, DeletedFile,
     ImageFileReader, RawReader, RecoveryHealth, RecoverySummary, RescueError, Result, ScanResult,
+    ScanSession, ScanSource,
 };
 
 use support::{
@@ -161,40 +163,57 @@ fn test_fixture_reader_reports_faults_at_the_requested_range() {
     assert!(cancel.load(Ordering::Relaxed));
 }
 
-// These tests specify the safe behavior and are expected to fail on 0.1.0.
-// Enable each one in the normal suite when its corresponding fix is verified.
-
 #[test]
-#[ignore = "FR-002: the baseline reopens images without binding their identity"]
-fn pending_replaced_source_is_rejected() {
+fn test_replaced_source_is_rejected() {
     let scratch = ScratchDir::new();
     let image_path = scratch.path().join("media.img");
-    let mut image = baseline_image();
-    fs::write(&image_path, &image).unwrap();
+    fs::write(&image_path, baseline_image()).unwrap();
 
-    let first_scan = {
-        let first_reader = ImageFileReader::open(&image_path).unwrap();
-        scan(&first_reader)
-    };
+    let cancel = AtomicBool::new(false);
+    let session = ScanSession::scan(ScanSource::Image(image_path.clone()), &cancel, |_| {}).unwrap();
+    assert!(session.items().iter().any(|item| item.id == PHOTO_ID as u64));
 
-    fs::rename(&image_path, scratch.path().join("previous.img")).unwrap();
-    image[PHOTO_FIRST_OFFSET..PHOTO_FIRST_OFFSET + CLUSTER_SIZE].fill(0xa6);
-    image[PHOTO_SECOND_OFFSET..PHOTO_SECOND_OFFSET + PHOTO_SIZE - CLUSTER_SIZE].fill(0xa6);
-    fs::write(&image_path, &image).unwrap();
+    replace_image(&image_path, &scratch.path().join("previous.img"));
 
-    let replacement = ImageFileReader::open(&image_path).unwrap();
+    let ids = HashSet::from([PHOTO_ID as u64]);
     let out = scratch.path().join("out");
-    let outcome = recover_items(
-        &replacement,
-        &[candidate(&first_scan, PHOTO_ID)],
-        &out,
-        false,
-        &AtomicBool::new(false),
-        |_| {},
-    );
-    assert_rejected_export(outcome, &out.join(PHOTO_NAME));
+    let outcome = session.recover(&ids, &out, false, &cancel, |_| {});
+    assert!(matches!(outcome, Err(RescueError::SourceChanged(_))));
+    assert!(!out.exists(), "source verification must precede destination creation");
+
+    let replacement = ScanSession::scan(ScanSource::Image(image_path), &cancel, |_| {}).unwrap();
+    let summary = replacement.recover(&ids, &out, false, &cancel, |_| {}).unwrap();
+    assert_eq!(summary.recovered_files, 1);
+    assert_eq!(fs::read(out.join(PHOTO_NAME)).unwrap(), vec![0xa6; PHOTO_SIZE]);
 }
 
+#[test]
+fn test_recovery_keeps_open_reader_if_path_changes_after_validation() {
+    let scratch = ScratchDir::new();
+    let image_path = scratch.path().join("media.img");
+    fs::write(&image_path, baseline_image()).unwrap();
+
+    let cancel = AtomicBool::new(false);
+    let session = ScanSession::scan(ScanSource::Image(image_path.clone()), &cancel, |_| {}).unwrap();
+    let ids = HashSet::from([PHOTO_ID as u64]);
+    let out = scratch.path().join("out");
+
+    let summary = session.recover(&ids, &out, false, &cancel, |_| {
+        replace_image(&image_path, &scratch.path().join("previous.img"));
+    }).unwrap();
+    assert_eq!(summary.recovered_files, 1);
+    assert_eq!(fs::read(out.join(PHOTO_NAME)).unwrap(), photo_payload());
+}
+
+fn replace_image(image_path: &Path, previous: &Path) {
+    fs::rename(image_path, previous).unwrap();
+    let mut image = baseline_image();
+    image[PHOTO_FIRST_OFFSET..PHOTO_FIRST_OFFSET + CLUSTER_SIZE].fill(0xa6);
+    image[PHOTO_SECOND_OFFSET..PHOTO_SECOND_OFFSET + PHOTO_SIZE - CLUSTER_SIZE].fill(0xa6);
+    fs::write(image_path, image).unwrap();
+}
+
+// These tests specify the safe behavior for later roadmap items.
 #[test]
 #[ignore = "FR-004: the baseline fills missing mappings with zeros"]
 fn pending_short_mapping_is_not_exported_as_complete() {
