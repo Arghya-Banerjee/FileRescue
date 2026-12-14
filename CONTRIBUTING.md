@@ -15,7 +15,11 @@ Use ordinary isolated images for repeatable tests. Hardware checks should use di
 
 Keep filesystem and output-safety logic in the core crate. Keep presentation and job orchestration in the UI crate. Use generated fixtures or sanitized test images. Never commit private disk images, real recovered data, keys or personal paths.
 
+See the [recovery fixture guide](crates/filerescue-core/tests/RECOVERY_FIXTURES.md) for the quick-scan ground truth, the opt-in regression expectations, and Windows packaging checks.
+
 ## Open a change
+
+Use [AGENTS.md](AGENTS.md) for the repository maintenance checklist before handing off a change.
 
 1. Reference the roadmap ID and describe the before-and-after behavior.
 2. Add a targeted regression test for changed detection, extraction or write safety when existing coverage misses the behavior.
