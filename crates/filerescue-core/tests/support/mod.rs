@@ -9,7 +9,7 @@ use filerescue_core::{RawReader, Result};
 pub const SECTOR_SIZE: usize = 512;
 const SECTORS_PER_CLUSTER: usize = 8;
 pub const CLUSTER_SIZE: usize = SECTOR_SIZE * SECTORS_PER_CLUSTER;
-const RECORD_SIZE: usize = 1024;
+pub const RECORD_SIZE: usize = 1024;
 const MFT_LCN: usize = 4;
 const MFT_CLUSTERS: usize = 8;
 const BASELINE_CLUSTERS: usize = 128;
@@ -126,6 +126,39 @@ fn build_image(total_clusters: usize) -> Vec<u8> {
 pub fn short_mapping_image() -> Vec<u8> {
     let mut image = baseline_image();
     put_photo_record(&mut image, &[(PHOTO_FIRST_LCN, 1)]);
+    // Keep the declared size and allocation of the original stream, with one mapped VCN.
+    let attr = data_attribute_offset(&image, PHOTO_ID);
+    image[attr + 40..attr + 48].copy_from_slice(&(3 * CLUSTER_SIZE as u64).to_le_bytes());
+    image
+}
+
+pub fn sparse_photo_image(initialized: usize) -> Vec<u8> {
+    let mut image = baseline_image();
+    let start = record_offset(PHOTO_ID);
+    let offset = data_attribute_offset(&image, PHOTO_ID);
+    let length = 88;
+    let attr = &mut image[offset..offset + length];
+    attr.fill(0);
+    attr[..4].copy_from_slice(&0x80_u32.to_le_bytes());
+    attr[4..8].copy_from_slice(&(length as u32).to_le_bytes());
+    attr[8] = 1;
+    attr[12..14].copy_from_slice(&0x8000_u16.to_le_bytes());
+    attr[14..16].copy_from_slice(&1_u16.to_le_bytes());
+    attr[24..32].copy_from_slice(&2_u64.to_le_bytes());
+    attr[32..34].copy_from_slice(&72_u16.to_le_bytes());
+    attr[40..48].copy_from_slice(&(3 * CLUSTER_SIZE as u64).to_le_bytes());
+    attr[48..56].copy_from_slice(&(PHOTO_SIZE as u64).to_le_bytes());
+    attr[56..64].copy_from_slice(&(initialized as u64).to_le_bytes());
+    attr[64..72].copy_from_slice(&(2 * CLUSTER_SIZE as u64).to_le_bytes());
+    // One mapped cluster, one sparse cluster, one mapped cluster. Sparse runs keep the LCN base.
+    attr[72..81].copy_from_slice(&[
+        0x11, 1, PHOTO_FIRST_LCN as u8, 0x01, 1,
+        0x11, 1, (PHOTO_SECOND_LCN - PHOTO_FIRST_LCN) as u8, 0,
+    ]);
+    let end = offset + length;
+    image[end..end + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+    let used = (end + 4 - start).next_multiple_of(8);
+    image[start + 24..start + 28].copy_from_slice(&(used as u32).to_le_bytes());
     image
 }
 
@@ -162,8 +195,15 @@ fn put_photo_record(image: &mut [u8], runs: &[(usize, usize)]) {
     );
 }
 
-fn record_offset(id: usize) -> usize {
+pub fn record_offset(id: usize) -> usize {
     MFT_LCN * CLUSTER_SIZE + id * RECORD_SIZE
+}
+
+// Fixture records put one resident filename before their optional data attribute.
+pub fn data_attribute_offset(image: &[u8], id: usize) -> usize {
+    let start = record_offset(id);
+    let first = start + u16::from_le_bytes(image[start + 20..start + 22].try_into().unwrap()) as usize;
+    first + u32::from_le_bytes(image[first + 4..first + 8].try_into().unwrap()) as usize
 }
 
 fn put_record(image: &mut [u8], id: usize, mut record: [u8; RECORD_SIZE]) {

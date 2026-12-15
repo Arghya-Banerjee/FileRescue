@@ -9,7 +9,10 @@ pub mod recovery;
 mod session;
 
 pub use io::{list_drives, DriveInfo, DriveKind, ImageFileReader, RawReader, VolumeReader};
-pub use ntfs::{scan_ntfs, DataRun, DataSource, NtfsBootSector, ScanProgress, ScanResult};
+pub use ntfs::{
+    scan_ntfs, DataRun, DataSource, ExtentSource, NtfsBootSector, ScanProgress, ScanResult,
+    StreamExtent, StreamMap,
+};
 pub use recovery::{
     is_same_drive, recover_items, validate_output_dir, RecoveryProgress, RecoverySummary,
 };
@@ -30,6 +33,20 @@ pub enum RescueError {
         #[source]
         source: std::io::Error,
     },
+
+    #[error("Missing stream data at byte {offset} ({length} bytes)")]
+    MissingStreamRange { offset: u64, length: u64 },
+
+    #[error("Unreadable stream data at byte {offset} ({length} bytes): {source}")]
+    UnreadableStreamRange {
+        offset: u64,
+        length: u64,
+        #[source]
+        source: Box<RescueError>,
+    },
+
+    #[error("Unsupported recovery source: {0}")]
+    UnsupportedStream(&'static str),
 
     #[error("Access denied. Please run FileRescue as Administrator.")]
     AccessDenied,

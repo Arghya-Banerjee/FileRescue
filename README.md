@@ -32,11 +32,17 @@ Find deleted files, inspect the clues NTFS still holds, and recover the items yo
 ## Recover a file
 
 1. **Choose a source.** Select a mounted NTFS volume or open a raw NTFS volume image. Use an offline copy where possible.
-2. **Scan and review.** Click **Scan for Deleted Files**, then search or filter the results and check the items you want. If you change sources, start a new scan before recovering.
+2. **Scan and review.** Click **Scan for Deleted Files**, then search or filter the results and check the items you want. Changing the selected source clears the results and checked items. Scan the new source before recovering.
 3. **Choose a destination.** Select a folder on a different physical drive. Click **Recover Selected**, then verify the outputs before relying on them.
 
 > [!NOTE]
 > **Recovering from an SSD?** A deleted filename or path can survive after TRIM has made the original data unavailable. A **Good** label reflects the allocation check. Use the original file or a known checksum to verify an export when you have one. [Microsoft guidance on NTFS delete notifications](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/fsutil-behavior)
+
+Recovery uses the same open source as the scan. If an image is replaced at its original path or a drive letter is reassigned, restore the scanned source or scan again. A live volume can still change between scanning and recovery.
+
+FileRescue checks NTFS geometry against the source before scanning. A volume image must include the declared NTFS byte range. On a live volume, Windows must report a volume length and logical sector geometry. Source read errors include the affected byte offset and length.
+
+The scanner skips torn NTFS records and records with invalid attributes. Recovery refuses files with missing initialized bytes. Declared sparse and uninitialized ranges recover as zeros. Compressed and encrypted streams, reparse points, offline files, and files requiring attribute-list assembly are unsupported. Recovery exports the ordinary unnamed stream when present. Alternate streams are omitted.
 
 ## What FileRescue supports
 
@@ -80,7 +86,7 @@ flowchart LR
     Source["NTFS volume or volume image"] --> Scan["Background NTFS scan"]
     Scan --> Browse["Search and select results"]
     Browse --> Extract["Background recovery"]
-    Source --> Extract
+    Scan -->|Retained source handle| Extract
     Extract --> Destination["Chosen output folder"]
 ```
 

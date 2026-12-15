@@ -1,6 +1,6 @@
-# FR-001 recovery fixtures and Windows verification
+# Recovery fixtures and Windows verification
 
-This test-only milestone establishes the 0.1.0 quick-scan baseline and reproduces six known failures. The fixtures generate their own bytes with no dependency on a live disk or a private image. Each filesystem test creates and owns a unique scratch directory under the Windows temp directory.
+These fixtures preserve the 0.1.0 quick-scan baseline and exercise later recovery changes. The fixtures generate their own bytes with no dependency on a live disk or a private image. Each filesystem test creates and owns a unique scratch directory under the Windows temp directory.
 
 ## Quick-scan ground truth
 
@@ -35,7 +35,7 @@ Run these commands in PowerShell at the repository root on the Windows build mac
 cargo test --workspace --locked
 ```
 
-With FR-003 applied, the `ntfs_recovery_tests` suite should report **11 passed, 0 failed, 7 ignored**. The ignored cases are the five known defects below and two optional hardware tests.
+With FR-004 applied, the `ntfs_recovery_tests` suite should report **19 passed, 0 failed, 5 ignored**. The ignored cases are the three known defects below and two optional hardware tests.
 
 To see the quick-scan counts printed by the baseline test:
 
@@ -51,17 +51,15 @@ Expect `0.1.0 quick-scan baseline: 32 records visited, 6 candidates`. This basel
 cargo test --locked -p filerescue-core --test ntfs_recovery_tests pending_ -- --ignored --test-threads=1
 ```
 
-With FR-002 applied, this opt-in command is expected to report **five failed tests** and exit nonzero. It enables only the five remaining known defects. Confirm each failure reaches its expected assertion. A build error or a fixture setup error is a separate problem to resolve before committing.
+With FR-004 applied, this opt-in command is expected to report **three failed tests** and exit nonzero. It enables only the three remaining known defects. Confirm each failure reaches its expected assertion. A build error or a fixture setup error is a separate problem to resolve before committing.
 
 | Regression | Expected baseline failure | Intended fix |
 | --- | --- | --- |
-| `pending_short_mapping_is_not_exported_as_complete` | A 9,000-byte stream with only one mapped cluster is reported recovered. The missing 4,904-byte tail becomes zeros. | FR-004 |
-| `pending_torn_record_is_not_trusted` | Record 26 still appears after deliberately changing its first sector's update-sequence trailer. The other fixture records are intact. | FR-004 |
 | `pending_collision_limit_preserves_existing_output` | With the original name and all 9,999 numbered alternatives occupied, recovery truncates the original scratch file. This case creates 10,000 small files and may take longer. | FR-005 |
 | `pending_interrupted_export_keeps_final_path_absent` | An injected source read error at the second 1 MiB write leaves the first 1 MiB visible under the final filename. | FR-006 |
 | `pending_cancel_during_only_file_stops_before_publish` | After the first successful read requests cancellation, the writer completes the only file and the summary omits cancellation. | FR-007 |
 
-The image replacement regression now runs in the normal suite. See the FR-002 checks below.
+The image replacement, short-mapping and torn-record regressions run in the normal suite. See the FR-002 and FR-004 checks below.
 
 The interrupted-output case injects an unreadable source range after a successful output chunk. Destination write faults such as disk-full still need dedicated coverage during FR-006. Replace the ignore marker on each pending test when its fix passes on Windows.
 
@@ -137,3 +135,23 @@ cargo test --locked -p filerescue-core --test ntfs_recovery_tests fr003_live_vol
 Expect one test to pass per device. It checks that the boot sector agrees with the reported logical size, reads the aligned and unaligned windows ending at the Windows-reported volume length, compares their overlapping bytes, and rejects a read beginning at that length.
 
 Launch `.\target\require-admin\debug\filerescue-ui.exe` and scan each test volume. For a volume with a known readable deleted fixture, recover it to an empty folder on a separate physical drive and compare its SHA-256 with the original. Record the Windows version, sector sizes, test results and any unavailable geometries in the FR-003 roadmap entry. Simulated transfers and 4 KiB image geometry cover the code paths. Device results require the corresponding hardware.
+
+## Before committing FR-004
+
+From the repository root on Windows x64 with stable Rust for MSVC and the Visual Studio C++ build tools, run these PowerShell commands. The first command uses the separately transferred file checker when it is present. Use a fresh FR-004 target directory for the workspace tests.
+
+```powershell
+if (Test-Path .\check-files.bat) { .\check-files.bat }
+cargo test --workspace --locked --target-dir target\fr004-verify
+cargo test --locked -p filerescue-core --test ntfs_recovery_tests --target-dir target\fr004-verify fr004_ -- --nocapture
+cargo build --locked -p filerescue-ui --target-dir target\fr004-verify
+cargo build --locked -p filerescue-ui --features require-admin --target-dir target\fr004-require-admin
+```
+
+The workspace tests should report two passing core unit tests, 19 passing integration tests, five ignored integration tests, and successful doctests. The focused command should report eight passed and zero failed. Both builds should exit successfully.
+
+The focused tests exercise torn trailers, malformed attribute headers and sizes, invalid mapping pairs and VCN ranges, a missing initialized tail, unreadable source ranges, unsupported stream types, and valid empty streams. The sparse fixture declares a 9,000-byte stream with 8,202 initialized bytes and 8,192 physically allocated bytes. The test compares all 9,000 output bytes against the known mapped payload and the declared zero ranges, and injects a source fault just after the initialized boundary to verify that those bytes are never read. The original fragmented-file and resident-file fixtures also compare the recovered bytes with the originals.
+
+The record fixup stride is 512 bytes and the stream sizes and mapping pairs come from the attribute header. [NTFS record layout](https://kernel.googlesource.com/pub/scm/linux/kernel/git/torvalds/linux/%2B/865730eec5435ce40a5dc3c615077d04c8f95098/fs/ntfs/layout.h) · [NTFS attribute header](https://learn.microsoft.com/en-us/windows/win32/devnotes/attribute-record-header)
+
+These tests use generated images and scratch directories, so they run without elevation or a disposable NTFS volume. Record actual Windows test and build results in the FR-004 roadmap entry. Keep the FR-003 live-volume matrix pending until it has been run.

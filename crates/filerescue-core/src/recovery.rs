@@ -6,7 +6,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::io::RawReader;
-use crate::ntfs::{read_from_runs, validate_runs, validate_stream_size, DataSource};
+use crate::ntfs::DataSource;
 use crate::{DeletedFile, RescueError, Result};
 
 /// Progress update emitted during recovery.
@@ -106,6 +106,11 @@ where
             bytes_written: summary.total_bytes_written,
         });
 
+        if let Err(error) = item.data.validate_export(reader.total_size()) {
+            summary.failed_items.push((item.path.clone(), error.to_string()));
+            continue;
+        }
+
         let target_path = if preserve_structure {
             let rel = sanitize_relative_path(&item.path, &item.name);
             dest_dir.join(rel)
@@ -144,32 +149,30 @@ where
 }
 
 fn write_recovered_file(reader: &dyn RawReader, item: &DeletedFile, dest: &Path) -> Result<u64> {
-    if let DataSource::NonResident { runs, real_size } = &item.data {
-        let limit = reader.total_size();
-        let mapped = validate_runs(item.cluster_size, runs, limit)?;
-        validate_stream_size(*real_size, mapped, limit)?;
-    }
-    let mut out_file = File::create(dest)?;
-
     match &item.data {
-        DataSource::Empty => Ok(0),
+        DataSource::Empty => {
+            File::create(dest)?;
+            Ok(0)
+        }
         DataSource::Resident(bytes) => {
-            out_file.write_all(bytes)?;
+            File::create(dest)?.write_all(bytes)?;
             Ok(bytes.len() as u64)
         }
-        DataSource::NonResident { runs, real_size } => {
-            const CHUNK_SIZE: usize = 1024 * 1024; // 1 MiB streaming buffer
+        DataSource::NonResident(map) => {
+            const CHUNK_SIZE: usize = 1024 * 1024;
+            let mut out_file = File::create(dest)?;
             let mut buf = vec![0u8; CHUNK_SIZE];
-            let mut offset = 0u64;
-
-            while offset < *real_size {
-                let to_read = (*real_size - offset).min(CHUNK_SIZE as u64) as usize;
-                read_from_runs(reader, item.cluster_size, runs, offset, &mut buf[..to_read])?;
+            let mut offset = 0;
+            let size = map.logical_size();
+            while offset < size {
+                let to_read = (size - offset).min(CHUNK_SIZE as u64) as usize;
+                map.read_exact_at(reader, offset, &mut buf[..to_read])?;
                 out_file.write_all(&buf[..to_read])?;
                 offset += to_read as u64;
             }
-            Ok(*real_size)
+            Ok(size)
         }
+        DataSource::Unsupported { reason, .. } => Err(RescueError::UnsupportedStream(*reason)),
     }
 }
 
