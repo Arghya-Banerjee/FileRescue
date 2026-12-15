@@ -35,7 +35,7 @@ Run these commands in PowerShell at the repository root on the Windows build mac
 cargo test --workspace --locked
 ```
 
-With FR-005 applied, the `ntfs_recovery_tests` suite should report **25 passed, 0 failed, 4 ignored**. The ignored cases are the two known defects below and two optional hardware tests.
+With FR-006 applied, the `ntfs_recovery_tests` suite should report **29 passed, 0 failed, 3 ignored**. The ignored cases are the cancellation regression below and two optional hardware tests.
 
 To see the quick-scan counts printed by the baseline test:
 
@@ -51,16 +51,15 @@ Expect `0.1.0 quick-scan baseline: 32 records visited, 6 candidates`. This basel
 cargo test --locked -p filerescue-core --test ntfs_recovery_tests pending_ -- --ignored --test-threads=1
 ```
 
-With FR-005 applied, this opt-in command is expected to report **two failed tests** and exit nonzero. It enables only the two remaining known defects. Confirm each failure reaches its expected assertion. A build error or a fixture setup error is a separate problem to resolve before committing.
+With FR-006 applied, this opt-in command is expected to report **one failed test** and exit nonzero. Confirm the failure reaches its expected assertion. A build error or a fixture setup error is a separate problem to resolve before committing.
 
 | Regression | Expected baseline failure | Intended fix |
 | --- | --- | --- |
-| `pending_interrupted_export_keeps_final_path_absent` | An injected source read error at the second 1 MiB write leaves the first 1 MiB visible under the final filename. | FR-006 |
-| `pending_cancel_during_only_file_stops_before_publish` | After the first successful read requests cancellation, the writer completes the only file and the summary omits cancellation. | FR-007 |
+| `pending_cancel_during_only_file_stops_before_publish` | A successful first read requests cancellation. Starting the next chunk read triggers the assertion. The publication cancellation check is covered in the normal suite. | FR-007 |
 
 The image replacement, short-mapping, torn-record and collision exhaustion regressions run in the normal suite. The collision exhaustion case creates 10,000 small files. See the FR-002 and FR-004 checks below.
 
-The interrupted-output case injects an unreadable source range after a successful output chunk. Destination write faults such as disk-full still need dedicated coverage during FR-006. Replace the ignore marker on each pending test when its fix passes on Windows.
+The interrupted-output regression now runs in the normal suite. Replace the remaining ignore marker when the FR-007 fix passes on Windows.
 
 ### 3. Build and smoke-test the executable
 
@@ -198,3 +197,30 @@ subst.exe T: /D
 ```
 
 Run the byte comparison in PowerShell 7 after step 1 and the directory listing after steps 2 through 4. When checking the expected file at the destination root, clear **Preserve original folder structure** before starting the job. Record the commands, Windows version and observed results in the FR-005 roadmap entry.
+
+## Before committing FR-006
+
+Use Windows x64, stable Rust for MSVC, the Visual Studio C++ build tools and a local NTFS temp directory reached through ordinary directories. Run from the Git checkout root in PowerShell. Carry `check-files.bat` separately if using it after a Git transfer.
+
+```powershell
+if (Test-Path -LiteralPath .\check-files.bat) { .\check-files.bat }
+git diff --check
+git diff --cached --check
+cargo test --workspace --locked --target-dir target\fr006
+cargo test --locked -p filerescue-core --target-dir target\fr006 fr006_ -- --nocapture
+cargo build --locked -p filerescue-ui --target-dir target\fr006
+cargo build --locked -p filerescue-ui --features require-admin --target-dir target\fr006-admin
+```
+
+Expect exit code 0 from every command that runs. The focused command passes one unit test and four integration tests. The unit test injects Win32 disk-full after writing a prefix and separately rejects a staged file of the wrong length. The integration tests check source read failure, preservation of an existing partial name during explicit salvage, cancellation and abrupt process exit. The workspace run also checks the late output collision and compares the baseline resident and fragmented output bytes with their known originals. The fixture SHA-256 values above identify those originals.
+
+Launch `.\target\fr006\debug\filerescue-ui.exe` as a standard user. Check that **Keep readable prefixes as .partial files** starts unchecked. Load a disposable NTFS image with a known deleted file, scan it, clear **Preserve original folder structure**, choose an empty output folder and recover the file. Confirm one complete file, no `.filerescue-stage-*.tmp` files, and matching SHA-256 hashes. Replace these two paths with your original and recovered files.
+
+```powershell
+$original = 'C:\fixtures\original.bin'
+$recovered = 'S:\fr006-output\original.bin'
+(Get-FileHash -Algorithm SHA256 -LiteralPath $original).Hash -eq (Get-FileHash -Algorithm SHA256 -LiteralPath $recovered).Hash
+Get-ChildItem -Force -LiteralPath (Split-Path -Parent $recovered)
+```
+
+Expect `True` and only the recovered file in the output folder. Enable the salvage checkbox and repeat with the readable image in a fresh output folder. Expect a complete file with the same hash. The injected source-fault fixture exercises actual partial publication. Record the Windows version, filesystem, commands and observed results in the FR-006 roadmap entry.

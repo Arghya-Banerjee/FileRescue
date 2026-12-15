@@ -9,7 +9,8 @@ use crate::io::{volume_guid, ImageIdentity};
 use crate::recovery::OutputPlan;
 use crate::{
     scan_ntfs, DeletedFile, ImageFileReader, NtfsBootSector, RawReader,
-    RecoveryProgress, RecoverySummary, RescueError, Result, ScanProgress, ScanResult, VolumeReader,
+    RecoveryMode, RecoveryProgress, RecoverySummary, RescueError, Result, ScanProgress, ScanResult,
+    VolumeReader,
 };
 
 /// User-selected location for a new scan.
@@ -151,7 +152,18 @@ impl ScanSession {
         dest_dir: &Path,
         preserve_structure: bool,
     ) -> Result<SessionRecoveryPlan> {
-        let output = self.prepare_output(selected_ids, dest_dir, preserve_structure)?;
+        self.plan_recovery_with_mode(selected_ids, dest_dir, preserve_structure, RecoveryMode::CompleteOnly)
+    }
+
+    /// Bind the selected recovery mode to the same read-only plan as the output names.
+    pub fn plan_recovery_with_mode(
+        self: &Arc<Self>,
+        selected_ids: &HashSet<u64>,
+        dest_dir: &Path,
+        preserve_structure: bool,
+        mode: RecoveryMode,
+    ) -> Result<SessionRecoveryPlan> {
+        let output = self.prepare_output(selected_ids, dest_dir, preserve_structure, mode)?;
         Ok(SessionRecoveryPlan { session: Arc::clone(self), output })
     }
 
@@ -164,7 +176,7 @@ impl ScanSession {
         cancel: &AtomicBool,
         on_progress: impl FnMut(RecoveryProgress),
     ) -> Result<RecoverySummary> {
-        let output = self.prepare_output(selected_ids, dest_dir, preserve_structure)?;
+        let output = self.prepare_output(selected_ids, dest_dir, preserve_structure, RecoveryMode::CompleteOnly)?;
         self.execute(output, false, cancel, on_progress)
     }
 
@@ -173,12 +185,13 @@ impl ScanSession {
         selected_ids: &HashSet<u64>,
         dest_dir: &Path,
         preserve_structure: bool,
+        mode: RecoveryMode,
     ) -> Result<OutputPlan> {
         self.source.verify()?;
         let items = self.items().iter().enumerate().filter(|(_, item)| {
             selected_ids.contains(&item.id)
         });
-        OutputPlan::new(self.source.reader(), items, dest_dir, preserve_structure)
+        OutputPlan::new(self.source.reader(), items, dest_dir, preserve_structure, mode)
     }
 
     fn execute(

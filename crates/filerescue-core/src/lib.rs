@@ -15,7 +15,8 @@ pub use ntfs::{
     StreamExtent, StreamMap,
 };
 pub use recovery::{
-    is_same_drive, recover_items, validate_output_dir, RecoveryProgress, RecoverySummary,
+    is_same_drive, recover_items, recover_items_with_mode, validate_output_dir, RecoveryMode,
+    RecoveryOutcome, RecoveryProgress, RecoveryStatus, RecoverySummary,
 };
 pub use session::{ScanSession, ScanSource, SessionRecoveryPlan};
 

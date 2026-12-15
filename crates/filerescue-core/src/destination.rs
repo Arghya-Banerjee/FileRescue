@@ -9,6 +9,7 @@ use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, RawHandle};
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::HANDLE;
@@ -252,15 +253,95 @@ pub(crate) fn create_directory(parent: &File, name: &OsStr) -> Result<File> {
     Ok(dir)
 }
 
-pub(crate) fn create_file(parent: &File, name: &OsStr) -> io::Result<File> {
-    open_child(parent, name, Child::NewFile)
+pub(crate) const STAGE_PREFIX: &str = ".filerescue-stage-";
+
+/// Owns an unpublished file. Renaming and cleanup both use the original handle.
+pub(crate) struct StagedFile {
+    pub file: File,
+    published: bool,
+}
+
+impl StagedFile {
+    pub fn create(parent: &File) -> io::Result<Self> {
+        static NEXT_STAGE: AtomicU64 = AtomicU64::new(0);
+        for _ in 0..128 {
+            let serial = NEXT_STAGE.fetch_add(1, Ordering::Relaxed);
+            let name = format!("{STAGE_PREFIX}{:08x}-{serial:016x}.tmp", std::process::id());
+            match open_child(parent, OsStr::new(&name), Child::Stage) {
+                Ok(file) => return Ok(Self { file, published: false }),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(io::Error::new(io::ErrorKind::AlreadyExists, "No available staging name"))
+    }
+
+    pub fn finalize(&self, expected_bytes: u64) -> io::Result<()> {
+        if self.file.metadata()?.len() != expected_bytes {
+            return Err(io::Error::other("Staged file length differs from the expected output length"));
+        }
+        self.file.sync_all()
+    }
+
+    pub fn publish(mut self, name: &OsStr) -> io::Result<()> {
+        if validate_component(name, 255).is_err() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "unsafe output name"));
+        }
+        let mut info = RenameInformation {
+            replace: 0,
+            // A null root and a simple name rename within the file's existing parent.
+            root: null_mut(),
+            name_length: 0,
+            name: [0; 258],
+        };
+        for (slot, unit) in info.name.iter_mut().zip(name.encode_wide()) {
+            *slot = unit;
+            info.name_length += size_of::<u16>() as u32;
+        }
+        set_file_information(&self.file, &mut info, FILE_RENAME_INFORMATION)?;
+        self.published = true;
+        Ok(())
+    }
+}
+
+impl Drop for StagedFile {
+    fn drop(&mut self) {
+        if !self.published {
+            let _ = set_file_information(&self.file, &mut 1u8, FILE_DISPOSITION_INFORMATION);
+        }
+    }
+}
+
+const FILE_RENAME_INFORMATION: u32 = 10;
+const FILE_DISPOSITION_INFORMATION: u32 = 13;
+
+#[repr(C)]
+struct RenameInformation {
+    replace: u32, // Zero for both ReplaceIfExists and the Flags union member.
+    root: RawHandle,
+    name_length: u32,
+    name: [u16; 258],
+}
+
+fn set_file_information<T>(file: &File, info: &mut T, class: u32) -> io::Result<()> {
+    let mut status_block = IoStatusBlock { status: 0, information: 0 };
+    // The staging handle is synchronous and the information buffer lives through the call.
+    let status = unsafe {
+        NtSetInformationFile(
+            file.as_raw_handle(), &mut status_block, (info as *mut T).cast(), size_of::<T>() as u32, class,
+        )
+    };
+    if status < 0 {
+        return Err(io::Error::from_raw_os_error(unsafe { RtlNtStatusToDosError(status) } as i32));
+    }
+    Ok(())
 }
 
 enum Child {
     Probe,
     Directory,
     NewDirectory,
-    NewFile,
+    Stage,
 }
 
 const FILE_READ_ATTRIBUTES: u32 = 0x80;
@@ -288,9 +369,9 @@ fn open_child(parent: &File, name: &OsStr, child: Child) -> io::Result<File> {
         // FILE_DIRECTORY_FILE has a restricted set of compatible options.
         // OBJ_DONT_REPARSE and FILE_CREATE protect this single-component create.
         Child::NewDirectory => (DIRECTORY_ACCESS, FILE_CREATE, FILE_DIRECTORY_FILE, 3),
-        Child::NewFile => (
-            0x4000_0000 | SYNCHRONIZE, FILE_CREATE,
-            FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT, 1,
+        Child::Stage => (
+            0x4000_0000 | 0x0001_0000 | FILE_READ_ATTRIBUTES | SYNCHRONIZE, // GENERIC_WRITE | DELETE
+            FILE_CREATE, FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT, 0,
         ),
     };
 
@@ -365,6 +446,14 @@ extern "system" {
     ) -> i32;
 
     fn RtlNtStatusToDosError(status: i32) -> u32;
+
+    fn NtSetInformationFile(
+        handle: RawHandle,
+        status_block: *mut IoStatusBlock,
+        info: *mut c_void,
+        length: u32,
+        class: u32,
+    ) -> i32;
 }
 
 #[cfg(test)]

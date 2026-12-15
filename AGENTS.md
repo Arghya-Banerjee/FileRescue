@@ -18,4 +18,13 @@
 
 - Run `check-files.bat` when available after changing the required file list or preparing a transfer. The script is Git-ignored and must be carried separately when transferring through Git.
 - Use static checks in this editing workspace. Run Rust builds and tests on the Rust-enabled Windows test machine or CI using [CONTRIBUTING.md](CONTRIBUTING.md).
-- Report what changed, what was verified, and what still needs testing on Windows. Keep maintenance edits tied to the actual change.
+- Keep maintenance edits tied to the actual change.
+
+### Final handoff order
+
+1. **Changes.** Summarize the work and any relevant limitations.
+2. **Testing.** Give the exact commands to verify the change and the expected results. State which checks ran and which are pending.
+3. **Changed files.** List only repository-relative paths, one per line, without per-file descriptions.
+4. **Branch name.** Suggest a new branch name. Use the roadmap ID when applicable, for example `fr-001/recovery-regression-fixtures`.
+5. **Commit message.** Provide a concise subject and a short body explaining what changed and why. Include the roadmap ID when applicable.
+6. **Pull request.** Provide a title and a ready-to-paste description with a brief summary and testing status. Include the roadmap ID when applicable.

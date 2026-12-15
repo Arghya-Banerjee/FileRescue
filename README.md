@@ -19,7 +19,7 @@ Find deleted files, inspect the clues NTFS still holds, and recover the items yo
 ---
 
 > [!IMPORTANT]
-> **FileRescue 0.1.0 is an early preview.** The app estimates recoverability from NTFS allocation data. An output file can be incomplete or corrupt even when recovery reports success. Save to a separate physical drive and verify the recovered files. [Known recovery issues](AUDIT.md#release-blocking-findings)
+> **FileRescue 0.1.0 is an early preview.** The app estimates recoverability from NTFS allocation data. A completed file can still contain corrupt or overwritten source data. Save to a separate physical drive and verify the recovered files. [Known recovery issues](AUDIT.md#release-blocking-findings)
 
 <a name="overview"></a>
 
@@ -43,6 +43,10 @@ Recovery uses the same open source as the scan. If an image is replaced at its o
 For live recovery, FileRescue checks the actual output volume and asks for approval when it matches the scanned volume. The approval applies to the reviewed destination and checked items. Another partition of the same physical drive can still be risky. An offline image can be recovered to its host volume.
 
 Use a local output folder reached through ordinary directories. FileRescue rejects junctions, mounted folders and other reparse points in the selected path. To use a volume mounted in a folder, choose its drive letter or volume GUID path. Recovery checks available space in advance and chooses alternate names for occupied paths. If another program takes a planned name during recovery, FileRescue reports a failure for that output and preserves the existing item.
+
+FileRescue writes each file to a temporary sibling, checks its length, flushes it, and then publishes it under the planned name. The summary counts complete files, partial files, failures, skipped items and cancellations. A forced exit can leave a `.filerescue-stage-*.tmp` file in the output folder. You can remove it after the job has ended.
+
+To keep a readable prefix after a source read error, enable **Keep readable prefixes as .partial files** before starting recovery. If one or more full chunks were copied successfully, FileRescue saves that prefix under a separate `.filerescue-partial-*.partial` name. A destination write failure or cancellation observed before publication discards the staged output. The mode uses the same source validation as ordinary recovery.
 
 FileRescue checks NTFS geometry against the source before scanning. A volume image must include the declared NTFS byte range. On a live volume, Windows must report a volume length and logical sector geometry. Source read errors include the affected byte offset and length.
 

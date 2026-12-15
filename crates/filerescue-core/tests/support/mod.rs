@@ -316,6 +316,7 @@ pub struct MemoryReader<'a> {
     bytes: &'a [u8],
     pub unreadable: Option<Range<usize>>,
     pub cancel_after_read: Option<&'a AtomicBool>,
+    pub before_read: Option<&'a (dyn Fn(u64) + Sync)>,
 }
 
 impl<'a> MemoryReader<'a> {
@@ -324,6 +325,7 @@ impl<'a> MemoryReader<'a> {
             bytes,
             unreadable: None,
             cancel_after_read: None,
+            before_read: None,
         }
     }
 }
@@ -338,6 +340,9 @@ impl RawReader for MemoryReader<'_> {
     }
 
     fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        if let Some(before_read) = self.before_read {
+            before_read(offset);
+        }
         let out_of_bounds = || Error::new(ErrorKind::UnexpectedEof, "read outside fixture");
         let start = usize::try_from(offset).map_err(|_| out_of_bounds())?;
         let end = start.checked_add(buf.len()).ok_or_else(out_of_bounds)?;

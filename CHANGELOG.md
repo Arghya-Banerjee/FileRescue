@@ -15,6 +15,7 @@ This log records user-facing changes. Planned work lives in the [roadmap](ROADMA
 
 ### Fixed
 
+- FR-006 publishes recovered files only after staging, length validation and a flush. The final rename preserves existing items, and the recovery summary distinguishes complete, partial, failed, skipped and cancelled items. An opt-in mode can save a readable prefix as a `.partial` file.
 - FR-005 resolves the destination volume before live recovery and binds same-volume approval to the planned outputs. The writer blocks reparse traversal, checks available space, and reserves files and directories without overwriting existing items.
 - FR-004 rejects torn NTFS records and invalid attributes, refuses exports with missing initialized data or unsupported stream types, and reports unreadable logical byte ranges. Explicit sparse and uninitialized ranges recover as zeros.
 - FR-003 rejects invalid NTFS geometry and truncated sources, bounds and aligns raw volume reads, and reports failed byte ranges with the underlying I/O error.

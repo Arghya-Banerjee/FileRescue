@@ -17,6 +17,8 @@ Keep filesystem and output-safety logic in the core crate. Keep presentation and
 
 See the [recovery fixture guide](crates/filerescue-core/tests/RECOVERY_FIXTURES.md) for the quick-scan ground truth, the opt-in regression expectations, and Windows packaging checks.
 
+For changes to output publication, run the [FR-006 Windows checks](crates/filerescue-core/tests/RECOVERY_FIXTURES.md#before-committing-fr-006) as well. The write-fault fixtures use a local NTFS temp directory and run without elevation.
+
 ## Open a change
 
 Use [AGENTS.md](AGENTS.md) for the repository maintenance checklist before handing off a change.
