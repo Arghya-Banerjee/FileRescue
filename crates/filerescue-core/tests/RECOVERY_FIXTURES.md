@@ -35,7 +35,7 @@ Run these commands in PowerShell at the repository root on the Windows build mac
 cargo test --workspace --locked
 ```
 
-With FR-002 applied, the `ntfs_recovery_tests` suite should report **6 passed, 0 failed, 6 ignored**. The ignored cases are the five known defects below and an optional hardware enumeration test.
+With FR-003 applied, the `ntfs_recovery_tests` suite should report **11 passed, 0 failed, 7 ignored**. The ignored cases are the five known defects below and two optional hardware tests.
 
 To see the quick-scan counts printed by the baseline test:
 
@@ -102,3 +102,38 @@ Use two disposable raw NTFS volume images (A and B) with distinct known deleted 
 3. **Reassign a drive letter.** Launch `.\target\require-admin\debug\filerescue-ui.exe` and approve the Administrator prompt. In Disk Management, assign the two disposable NTFS volumes letters `R:` and `S:` if available. Scan `R:`, check a recoverable item and leave FileRescue open. In Disk Management, use **Change Drive Letter and Paths** to move the original `R:` to a spare letter, then move `S:` to `R:`. Attempt recovery without changing the selected source or scanning again. Verify that recovery reports the source changed and the destination stays empty. Scan `R:` again and verify the results belong to the second volume. Restore the test drive letters after closing FileRescue.
 
 Record the Windows version, test results and the outcomes of the three manual checks in the FR-002 roadmap entry.
+
+## Before committing FR-003
+
+From the repository root on Windows x64 with stable Rust for MSVC and the Visual Studio C++ build tools, run in PowerShell:
+
+```powershell
+.\check-files.bat
+cargo test --workspace --locked
+cargo test --locked -p filerescue-core fr003_ -- --nocapture
+cargo build --locked -p filerescue-ui
+cargo build --locked -p filerescue-ui --features require-admin --target-dir target\require-admin
+```
+
+Expect each command to exit 0. The targeted command should pass two core unit tests and five integration tests, with the live-volume test ignored. It covers aligned transfer windows across a 4 MiB boundary, Win32 error code preservation, malformed boot data, truncated images, MFT and data-run bounds, and a synthetic image declaring 4 KiB sectors. The workspace tests also verify the original 32-record, six-candidate baseline and compare the recovered payloads byte for byte.
+
+### Live volume checks
+
+Use an elevated PowerShell window and a disposable mounted NTFS volume for each geometry. Replace `R` with the test drive letter without the colon. Confirm the logical and physical sector sizes with `fsutil` before running the test. [Windows sector information](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/fsutil-fsinfo)
+
+| Geometry | Logical bytes | Physical bytes |
+| --- | ---: | ---: |
+| 512n | 512 | 512 |
+| 512e | 512 | 4096 |
+| 4Kn | 4096 | 4096 |
+
+```powershell
+$env:FILERESCUE_TEST_DRIVE = 'R'
+fsutil fsinfo sectorinfo "${env:FILERESCUE_TEST_DRIVE}:"
+$env:FILERESCUE_TEST_LOGICAL_SECTOR = '512'  # Use '4096' for 4Kn.
+cargo test --locked -p filerescue-core --test ntfs_recovery_tests fr003_live_volume_tail -- --ignored --exact --nocapture
+```
+
+Expect one test to pass per device. It checks that the boot sector agrees with the reported logical size, reads the aligned and unaligned windows ending at the Windows-reported volume length, compares their overlapping bytes, and rejects a read beginning at that length.
+
+Launch `.\target\require-admin\debug\filerescue-ui.exe` and scan each test volume. For a volume with a known readable deleted fixture, recover it to an empty folder on a separate physical drive and compare its SHA-256 with the original. Record the Windows version, sector sizes, test results and any unavailable geometries in the FR-003 roadmap entry. Simulated transfers and 4 KiB image geometry cover the code paths. Device results require the corresponding hardware.

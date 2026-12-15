@@ -3,13 +3,21 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::io::RawReader;
+use crate::io::{read_source, valid_sector_size, RawReader};
 use crate::{DeletedFile, RecoveryHealth, RescueError, Result};
 
 const ATTR_STANDARD_INFO: u32 = 0x10;
 const ATTR_FILE_NAME: u32 = 0x30;
 const ATTR_DATA: u32 = 0x80;
 const ATTR_END: u32 = 0xFFFF_FFFF;
+const FIXUP_STRIDE: usize = 512;
+const MAX_CLUSTER_SIZE: u32 = 2 * 1024 * 1024;
+const MAX_RECORD_SIZE: u32 = 64 * 1024;
+const MAX_BATCH_BYTES: usize = 4 * 1024 * 1024;
+
+fn invalid(message: &str) -> RescueError {
+    RescueError::InvalidFilesystem(message.into())
+}
 
 /// A contiguous run of clusters on disk (or a sparse zero-filled run when `lcn` is `None`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,7 +44,7 @@ pub enum DataSource {
 #[derive(Debug, Clone, Copy)]
 pub struct NtfsBootSector {
     pub bytes_per_sector: u16,
-    pub sectors_per_cluster: u8,
+    pub sectors_per_cluster: u32,
     pub cluster_size: u32,
     pub total_sectors: u64,
     pub mft_lcn: u64,
@@ -57,33 +65,45 @@ impl NtfsBootSector {
         }
 
         let bytes_per_sector = u16::from_le_bytes([sector[11], sector[12]]);
-        let sectors_per_cluster = sector[13];
-        if bytes_per_sector == 0 || !bytes_per_sector.is_power_of_two() || sectors_per_cluster == 0 {
-            return Err(RescueError::InvalidFilesystem(
-                "Invalid NTFS sector or cluster geometry".into(),
-            ));
+        let sectors_per_cluster = match sector[13] {
+            encoded @ 1..=128 => u32::from(encoded),
+            encoded @ 0xf4..=0xff => 1u32 << (encoded as i8).unsigned_abs(),
+            _ => return Err(invalid("Invalid sectors per cluster")),
+        };
+        let cluster_size = u32::from(bytes_per_sector) * sectors_per_cluster;
+        if !valid_sector_size(bytes_per_sector.into())
+            || !sectors_per_cluster.is_power_of_two()
+            || cluster_size > MAX_CLUSTER_SIZE
+        {
+            return Err(invalid("Invalid NTFS sector or cluster geometry"));
         }
 
-        let cluster_size = (bytes_per_sector as u32) * (sectors_per_cluster as u32);
         let total_sectors = u64::from_le_bytes(sector[40..48].try_into().unwrap());
+        let volume_bytes = total_sectors
+            .checked_mul(u64::from(bytes_per_sector))
+            .filter(|&bytes| bytes <= i64::MAX as u64)
+            .ok_or_else(|| invalid("NTFS volume length overflow"))?;
         let mft_lcn = u64::from_le_bytes(sector[48..56].try_into().unwrap());
-        let raw_clusters_per_mft = sector[64] as i8;
-
-        let mft_record_size = if raw_clusters_per_mft > 0 {
-            (raw_clusters_per_mft as u32) * cluster_size
-        } else if raw_clusters_per_mft < 0 {
-            let shift = (-raw_clusters_per_mft) as u32;
-            if shift >= 20 {
-                return Err(RescueError::InvalidFilesystem(
-                    "Invalid MFT record size shift".into(),
-                ));
-            }
-            1u32 << shift
-        } else {
-            return Err(RescueError::InvalidFilesystem(
-                "Zero MFT record size in boot sector".into(),
-            ));
+        let record_encoding = sector[64] as i8;
+        let mft_record_size = match record_encoding {
+            1..=127 => u32::from(record_encoding as u8) * cluster_size,
+            -128..=-1 => 1u32.checked_shl(record_encoding.unsigned_abs().into()).unwrap_or(0),
+            0 => 0,
         };
+        if !(FIXUP_STRIDE as u32..=MAX_RECORD_SIZE).contains(&mft_record_size)
+            || !mft_record_size.is_power_of_two()
+        {
+            return Err(invalid("Invalid or unsupported MFT record size"));
+        }
+
+        let cluster_bytes = u64::from(cluster_size);
+        let mft_end = mft_lcn.checked_mul(cluster_bytes)
+            .and_then(|start| start.checked_add(u64::from(mft_record_size)));
+        if mft_lcn == 0 || mft_lcn >= volume_bytes / cluster_bytes
+            || mft_end.is_none_or(|end| end > volume_bytes)
+        {
+            return Err(invalid("MFT record 0 lies outside the NTFS volume"));
+        }
 
         Ok(Self {
             bytes_per_sector,
@@ -133,33 +153,52 @@ where
     F: FnMut(ScanProgress),
 {
     let mut boot_buf = [0u8; 512];
-    reader.read_exact_at(0, &mut boot_buf)?;
+    read_source(reader, 0, &mut boot_buf)?;
     let boot = NtfsBootSector::parse(&boot_buf)?;
-
-    let mft_start_offset = boot
-        .mft_lcn
-        .checked_mul(boot.cluster_size as u64)
-        .ok_or_else(|| RescueError::InvalidFilesystem("MFT offset overflow".into()))?;
-
-    let mut mft0_buf = vec![0u8; boot.mft_record_size as usize];
-    reader.read_exact_at(mft_start_offset, &mut mft0_buf)?;
-    let mft0 = parse_mft_record(&mut mft0_buf)?
-        .ok_or_else(|| RescueError::InvalidFilesystem("Invalid $MFT record 0".into()))?;
-
-    let mft_runs = match mft0.data {
-        DataSource::NonResident { runs, real_size } => (runs, real_size),
-        _ => {
-            return Err(RescueError::InvalidFilesystem(
-                "$MFT record 0 has no non-resident data runs".into(),
-            ))
+    let volume_bytes = boot.total_sectors * u64::from(boot.bytes_per_sector);
+    if reader
+        .device_sector_size()
+        .is_some_and(|sector| sector != u32::from(boot.bytes_per_sector))
+    {
+        return Err(invalid("NTFS sector size differs from the device logical sector size"));
+    }
+    if let Some(source_size) = reader.total_size() {
+        if volume_bytes > source_size {
+            return Err(RescueError::InvalidFilesystem(format!(
+                "NTFS volume declares {volume_bytes} bytes but the source contains {source_size} bytes"
+            )));
         }
+    }
+
+    let cluster_bytes = u64::from(boot.cluster_size);
+    let mft_start_offset = boot.mft_lcn * cluster_bytes;
+    let mut mft0_buf = vec![0u8; boot.mft_record_size as usize];
+    read_source(reader, mft_start_offset, &mut mft0_buf)?;
+    let mft0 = parse_mft_record(&mut mft0_buf, &boot)?
+        .ok_or_else(|| invalid("Invalid $MFT record 0"))?;
+
+    let (mft_runs, mft_total_bytes) = match mft0.data {
+        DataSource::NonResident { runs, real_size } => (runs, real_size),
+        _ => return Err(invalid("$MFT record 0 has no non-resident data runs")),
     };
+    let record_bytes = u64::from(boot.mft_record_size);
+    let mft_mapped_bytes = validate_runs(boot.cluster_size, &mft_runs, Some(volume_bytes))?;
+    if mft_runs.first().and_then(|run| run.lcn) != Some(boot.mft_lcn)
+        || mft_runs.iter().any(|run| run.lcn.is_none())
+        || mft_total_bytes < record_bytes
+        || mft_total_bytes % record_bytes != 0
+        || mft_total_bytes > mft_mapped_bytes.min(volume_bytes)
+    {
+        return Err(invalid("Invalid $MFT size or physical mapping"));
+    }
+    let total_records = mft_total_bytes / record_bytes;
 
-    let mft_total_bytes = mft_runs.1;
-    let total_records = mft_total_bytes / (boot.mft_record_size as u64);
-
-    // Try loading $Bitmap (MFT record 6) so we can report cluster overwrite health.
-    let bitmap = load_bitmap(reader, &boot, &mft_runs.0).unwrap_or_default();
+    // The allocation bitmap is optional. Record 6 must fit inside the MFT stream.
+    let bitmap = if total_records > 6 {
+        load_bitmap(reader, &boot, &mft_runs).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
 
     // Map of MFT record ID -> (name, parent_id) for all directories (active & deleted)
     // so we can reconstruct full folder paths.
@@ -168,10 +207,11 @@ where
     // Deleted Recycle Bin $I files keyed by (parent_id, suffix) e.g. "ABC123.jpg"
     let mut recycle_info_map: HashMap<(u64, String), String> = HashMap::new();
 
-    // Stream $MFT in batches of 512 records (~512 KiB per read) for high speed.
+    // Keep the usual 512-record batch while capping its byte size.
     const BATCH_RECORDS: usize = 512;
     let rec_size = boot.mft_record_size as usize;
-    let mut batch_buf = vec![0u8; BATCH_RECORDS * rec_size];
+    let batch_records = BATCH_RECORDS.min(MAX_BATCH_BYTES / rec_size);
+    let mut batch_buf = vec![0u8; batch_records * rec_size];
 
     let mut record_id: u64 = 0;
     let mut mft_byte_offset: u64 = 0;
@@ -183,17 +223,13 @@ where
             break;
         }
 
-        let remaining_bytes = (mft_total_bytes - mft_byte_offset) as usize;
-        let to_read = remaining_bytes.min(batch_buf.len());
-        let records_in_batch = to_read / rec_size;
-        if records_in_batch == 0 {
-            break;
-        }
+        let remaining_records = (mft_total_bytes - mft_byte_offset) / record_bytes;
+        let records_in_batch = remaining_records.min(batch_records as u64) as usize;
 
         read_from_runs(
             reader,
             boot.cluster_size,
-            &mft_runs.0,
+            &mft_runs,
             mft_byte_offset,
             &mut batch_buf[..records_in_batch * rec_size],
         )?;
@@ -202,7 +238,7 @@ where
             let start = i * rec_size;
             let rec_slice = &mut batch_buf[start..start + rec_size];
 
-            if let Ok(Some(parsed)) = parse_mft_record(rec_slice) {
+            if let Ok(Some(parsed)) = parse_mft_record(rec_slice, &boot) {
                 if !parsed.is_extension {
                     if parsed.is_dir {
                         if let Some(ref name) = parsed.name {
@@ -334,14 +370,20 @@ fn load_bitmap(reader: &dyn RawReader, boot: &NtfsBootSector, mft_runs: &[DataRu
     let rec_size = boot.mft_record_size as usize;
     let mut rec6 = vec![0u8; rec_size];
     read_from_runs(reader, boot.cluster_size, mft_runs, 6 * rec_size as u64, &mut rec6)?;
-    let parsed = parse_mft_record(&mut rec6)?
+    let parsed = parse_mft_record(&mut rec6, boot)?
         .ok_or_else(|| RescueError::InvalidFilesystem("Invalid $Bitmap record".into()))?;
 
     match parsed.data {
         DataSource::Resident(bytes) => Ok(bytes),
         DataSource::NonResident { runs, real_size } => {
             // Cap bitmap read at 256 MiB (covers up to 8 TiB at 4 KiB clusters).
-            let max_bytes = real_size.min(256 * 1024 * 1024) as usize;
+            let volume_clusters = boot.total_sectors / u64::from(boot.sectors_per_cluster);
+            let mapped_bytes = validate_runs(boot.cluster_size, &runs, None)?;
+            let max_bytes = real_size.min(volume_clusters.div_ceil(8)).min(256 * 1024 * 1024);
+            if max_bytes > mapped_bytes {
+                return Err(invalid("$Bitmap read exceeds its mapping"));
+            }
+            let max_bytes = max_bytes as usize;
             let mut buf = vec![0u8; max_bytes];
             read_from_runs(reader, boot.cluster_size, &runs, 0, &mut buf)?;
             Ok(buf)
@@ -367,11 +409,11 @@ fn assess_health(data: &DataSource, bitmap: &[u8]) -> RecoveryHealth {
                 let mut idx = 0u64;
                 while idx < run.cluster_count {
                     let lcn = start_lcn + idx;
-                    let byte_idx = (lcn / 8) as usize;
+                    let byte_idx = lcn / 8;
                     let bit_idx = (lcn % 8) as u8;
-                    if byte_idx < bitmap.len() {
+                    if byte_idx < bitmap.len() as u64 {
                         total_clusters += 1;
-                        if (bitmap[byte_idx] & (1 << bit_idx)) != 0 {
+                        if (bitmap[byte_idx as usize] & (1 << bit_idx)) != 0 {
                             allocated_clusters += 1;
                         }
                     }
@@ -444,6 +486,60 @@ fn read_recycle_info_original_path(
     }
 }
 
+fn run_byte_range(
+    run: &DataRun,
+    cluster_size: u64,
+    physical_limit: Option<u64>,
+) -> Result<(u64, Option<u64>)> {
+    let length = run.cluster_count.checked_mul(cluster_size)
+        .filter(|&length| length > 0 && length <= i64::MAX as u64)
+        .ok_or_else(|| invalid("Invalid data run length"))?;
+    let disk_start = if let Some(lcn) = run.lcn {
+        let start = lcn.checked_mul(cluster_size)
+            .ok_or_else(|| invalid("Data run LCN byte offset overflow"))?;
+        let end = start.checked_add(length)
+            .filter(|&end| end <= i64::MAX as u64)
+            .ok_or_else(|| invalid("Data run LCN byte range overflow"))?;
+        if physical_limit.is_some_and(|limit| end > limit) {
+            return Err(RescueError::InvalidFilesystem(format!(
+                "Data run at byte {start} ({length} bytes) exceeds the volume length"
+            )));
+        }
+        Some(start)
+    } else {
+        None
+    };
+    Ok((length, disk_start))
+}
+
+fn vcn_end(start: u64, length: u64) -> Result<u64> {
+    start.checked_add(length)
+        .filter(|&end| end <= i64::MAX as u64)
+        .ok_or_else(|| invalid("Data run VCN byte range overflow"))
+}
+
+fn checked_cluster_size(cluster_size: u32) -> Result<u64> {
+    if !(512..=MAX_CLUSTER_SIZE).contains(&cluster_size) || !cluster_size.is_power_of_two() {
+        return Err(invalid("Invalid data run cluster size"));
+    }
+    Ok(u64::from(cluster_size))
+}
+
+pub(crate) fn validate_runs(cluster_size: u32, runs: &[DataRun], limit: Option<u64>) -> Result<u64> {
+    let cluster_bytes = checked_cluster_size(cluster_size)?;
+    runs.iter().try_fold(0, |logical, run| {
+        let (length, _) = run_byte_range(run, cluster_bytes, limit)?;
+        vcn_end(logical, length)
+    })
+}
+
+pub(crate) fn validate_stream_size(size: u64, mapped: u64, volume: Option<u64>) -> Result<()> {
+    if size > i64::MAX as u64 || volume.is_some_and(|bytes| size > bytes.max(mapped)) {
+        return Err(invalid("Nonresident stream size exceeds its source and logical mapping"));
+    }
+    Ok(())
+}
+
 /// Reads bytes from a list of NTFS data runs starting at `logical_offset`.
 pub fn read_from_runs(
     reader: &dyn RawReader,
@@ -455,50 +551,39 @@ pub fn read_from_runs(
     if out.is_empty() {
         return Ok(());
     }
-    let cs = cluster_size as u64;
-    let mut cur_logical = 0u64;
-    let mut out_pos = 0usize;
+    let cluster_bytes = checked_cluster_size(cluster_size)?;
+    vcn_end(logical_offset, out.len() as u64)?;
+    let mut cur_logical = 0;
+    let mut out_pos = 0;
+    let physical_limit = reader.total_size();
 
     for run in runs {
-        let run_bytes = run.cluster_count.saturating_mul(cs);
-        let run_end = cur_logical.saturating_add(run_bytes);
-
-        if run_end <= logical_offset {
-            cur_logical = run_end;
-            continue;
-        }
-
-        let start_in_run = logical_offset.saturating_sub(cur_logical);
-        let avail_in_run = run_bytes - start_in_run;
-        let to_read = (out.len() - out_pos).min(avail_in_run as usize);
-
-        match run.lcn {
-            Some(lcn) => {
-                let disk_offset = lcn.saturating_mul(cs).saturating_add(start_in_run);
-                reader.read_exact_at(disk_offset, &mut out[out_pos..out_pos + to_read])?;
+        let (run_bytes, disk_start) = run_byte_range(run, cluster_bytes, physical_limit)?;
+        let run_end = vcn_end(cur_logical, run_bytes)?;
+        if run_end > logical_offset {
+            let start_in_run = logical_offset.saturating_sub(cur_logical);
+            let to_read = (run_bytes - start_in_run).min((out.len() - out_pos) as u64) as usize;
+            let chunk = &mut out[out_pos..out_pos + to_read];
+            if let Some(start) = disk_start {
+                read_source(reader, start + start_in_run, chunk)?;
+            } else {
+                chunk.fill(0);
             }
-            None => {
-                // Sparse run: zero-fill.
-                out[out_pos..out_pos + to_read].fill(0);
+            out_pos += to_read;
+            if out_pos == out.len() {
+                break;
             }
         }
-
-        out_pos += to_read;
         cur_logical = run_end;
-        if out_pos >= out.len() {
-            break;
-        }
     }
 
-    if out_pos < out.len() {
-        // Zero-fill any tail beyond allocated runs (e.g. sparse trailing bytes).
-        out[out_pos..].fill(0);
-    }
+    // Missing ordinary stream mappings are handled by FR-004.
+    out[out_pos..].fill(0);
     Ok(())
 }
 
 /// Applies the NTFS Update Sequence Array (fixup) and parses an MFT record.
-fn parse_mft_record(rec: &mut [u8]) -> Result<Option<ParsedMftRecord>> {
+fn parse_mft_record(rec: &mut [u8], boot: &NtfsBootSector) -> Result<Option<ParsedMftRecord>> {
     if rec.len() < 48 || &rec[0..4] != b"FILE" {
         return Ok(None);
     }
@@ -513,7 +598,7 @@ fn parse_mft_record(rec: &mut [u8]) -> Result<Option<ParsedMftRecord>> {
     if usa_count >= 1 && usa_offset + usa_count * 2 <= rec.len() {
         let usn = [rec[usa_offset], rec[usa_offset + 1]];
         for i in 1..usa_count {
-            let sector_end = i * 512 - 2;
+            let sector_end = i * FIXUP_STRIDE - 2;
             if sector_end + 2 <= rec.len() && rec[sector_end..sector_end + 2] == usn {
                 let fixup_pos = usa_offset + i * 2;
                 rec[sector_end] = rec[fixup_pos];
@@ -601,7 +686,22 @@ fn parse_mft_record(rec: &mut [u8]) -> Result<Option<ParsedMftRecord>> {
                         u64::from_le_bytes(rec[offset + 48..offset + 56].try_into().unwrap());
                     let abs_run = offset + runlist_off;
                     if abs_run <= offset + attr_len {
-                        let runs = parse_data_runs(&rec[abs_run..offset + attr_len]);
+                        let runs = parse_data_runs(&rec[abs_run..offset + attr_len])?;
+                        let first_vcn = u64::from_le_bytes(rec[offset + 16..offset + 24].try_into().unwrap());
+                        let last_vcn = u64::from_le_bytes(rec[offset + 24..offset + 32].try_into().unwrap());
+                        if first_vcn != 0 && !is_extension {
+                            return Err(invalid("Base record data stream starts after VCN zero"));
+                        }
+                        let volume_bytes = boot.total_sectors * u64::from(boot.bytes_per_sector);
+                        let mapped_bytes = validate_runs(boot.cluster_size, &runs, Some(volume_bytes))?;
+                        validate_vcn_range(
+                            first_vcn,
+                            last_vcn,
+                            boot.cluster_size,
+                            mapped_bytes,
+                            real_size,
+                        )?;
+                        validate_stream_size(real_size, mapped_bytes, Some(volume_bytes))?;
                         data = DataSource::NonResident { runs, real_size };
                     }
                 }
@@ -623,8 +723,23 @@ fn parse_mft_record(rec: &mut [u8]) -> Result<Option<ParsedMftRecord>> {
     }))
 }
 
+fn validate_vcn_range(first: u64, last: u64, cluster_size: u32, mapped: u64, size: u64) -> Result<()> {
+    if first == 0 && last == u64::MAX && mapped == 0 && size == 0 {
+        return Ok(());
+    }
+    let cluster_bytes = u64::from(cluster_size);
+    let vcn_byte = |vcn: u64| vcn.checked_mul(cluster_bytes).filter(|&n| n <= i64::MAX as u64);
+    let start = vcn_byte(first).ok_or_else(|| invalid("First VCN byte offset overflow"))?;
+    let end = last.checked_add(1).and_then(vcn_byte)
+        .ok_or_else(|| invalid("Last VCN byte offset overflow"))?;
+    if first > last || vcn_end(start, mapped)? > end {
+        return Err(invalid("Invalid nonresident stream VCN range"));
+    }
+    Ok(())
+}
+
 /// Decodes NTFS variable-length Data Runs.
-pub fn parse_data_runs(bytes: &[u8]) -> Vec<DataRun> {
+pub fn parse_data_runs(bytes: &[u8]) -> Result<Vec<DataRun>> {
     let mut runs = Vec::new();
     let mut pos = 0usize;
     let mut current_lcn: i64 = 0;
@@ -657,16 +772,14 @@ pub fn parse_data_runs(bytes: &[u8]) -> Vec<DataRun> {
             off_buf[..off_size].copy_from_slice(&bytes[pos..pos + off_size]);
             let delta = i64::from_le_bytes(off_buf);
             pos += off_size;
-            current_lcn = current_lcn.saturating_add(delta);
-            if current_lcn < 0 {
-                None
-            } else {
-                Some(current_lcn as u64)
-            }
+            current_lcn = current_lcn.checked_add(delta)
+                .filter(|&lcn| lcn >= 0)
+                .ok_or_else(|| invalid("Data run LCN delta overflows or becomes negative"))?;
+            Some(current_lcn as u64)
         };
 
         runs.push(DataRun { lcn, cluster_count });
     }
 
-    runs
+    Ok(runs)
 }

@@ -6,7 +6,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::io::RawReader;
-use crate::ntfs::{read_from_runs, DataSource};
+use crate::ntfs::{read_from_runs, validate_runs, validate_stream_size, DataSource};
 use crate::{DeletedFile, RescueError, Result};
 
 /// Progress update emitted during recovery.
@@ -144,6 +144,11 @@ where
 }
 
 fn write_recovered_file(reader: &dyn RawReader, item: &DeletedFile, dest: &Path) -> Result<u64> {
+    if let DataSource::NonResident { runs, real_size } = &item.data {
+        let limit = reader.total_size();
+        let mapped = validate_runs(item.cluster_size, runs, limit)?;
+        validate_stream_size(*real_size, mapped, limit)?;
+    }
     let mut out_file = File::create(dest)?;
 
     match &item.data {
@@ -158,7 +163,7 @@ fn write_recovered_file(reader: &dyn RawReader, item: &DeletedFile, dest: &Path)
             let mut offset = 0u64;
 
             while offset < *real_size {
-                let to_read = ((*real_size - offset) as usize).min(CHUNK_SIZE);
+                let to_read = (*real_size - offset).min(CHUNK_SIZE as u64) as usize;
                 read_from_runs(reader, item.cluster_size, runs, offset, &mut buf[..to_read])?;
                 out_file.write_all(&buf[..to_read])?;
                 offset += to_read as u64;
