@@ -50,7 +50,7 @@ pub enum DataSource {
 }
 
 impl DataSource {
-    fn logical_size(&self) -> u64 {
+    pub(crate) fn logical_size(&self) -> u64 {
         match self {
             Self::Resident(bytes) => bytes.len() as u64,
             Self::NonResident(map) => map.logical_size,

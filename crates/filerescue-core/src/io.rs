@@ -13,7 +13,8 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FileIdInfo, GetDiskFreeSpaceExW, GetDriveTypeW, GetFileInformationByHandleEx, GetLogicalDrives,
-    GetVolumeInformationW, GetVolumeNameForVolumeMountPointW, ReadFile, SetFilePointerEx,
+    GetVolumeInformationW, GetVolumeNameForVolumeMountPointW, QueryDosDeviceW, ReadFile,
+    SetFilePointerEx,
     FILE_ATTRIBUTE_NORMAL, FILE_BEGIN, FILE_ID_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ,
     FILE_SHARE_WRITE, OPEN_EXISTING,
 };
@@ -77,6 +78,12 @@ pub trait RawReader: Send + Sync {
 
     /// Actual device logical sector size when the reader requires aligned transfers.
     fn device_sector_size(&self) -> Option<u32> {
+        None
+    }
+
+    /// The pinned NT volume device name for live media. Reader adapters must forward it.
+    /// Offline image and in-memory readers have no live volume device.
+    fn live_volume_device(&self) -> Option<&str> {
         None
     }
 
@@ -181,6 +188,28 @@ pub(crate) fn volume_guid(letter: char) -> Result<String> {
     unsafe { GetVolumeNameForVolumeMountPointW(PCWSTR(root.as_ptr()), &mut guid) }
         .map_err(|_| std::io::Error::last_os_error())?;
     Ok(utf16_z_to_string(&guid))
+}
+
+pub(crate) fn volume_device(guid: &str) -> Result<String> {
+    let name = guid.strip_prefix(r"\\?\").ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "Invalid volume GUID path")
+    })?;
+    let wide: Vec<u16> = name.trim_end_matches('\\').encode_utf16().chain([0]).collect();
+    let mut target = [0; 1024];
+    if unsafe { QueryDosDeviceW(PCWSTR(wide.as_ptr()), Some(&mut target)) } == 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    let target = utf16_z_to_string(&target);
+    let device = target.trim_end_matches('\\');
+    let mut parts = device.split('\\');
+    if matches!(
+        (parts.next(), parts.next(), parts.next(), parts.next()),
+        (Some(""), Some(namespace), Some(name), None)
+            if namespace.eq_ignore_ascii_case("Device") && !name.is_empty()
+    ) {
+        return Ok(device.to_owned());
+    }
+    Err(io::Error::other("Volume GUID has no direct NT device name").into())
 }
 
 fn open_volume_handle(path: &str) -> Result<HANDLE> {
@@ -308,21 +337,27 @@ unsafe impl Sync for VolumeReader {}
 pub struct VolumeReader {
     handle: Mutex<HandleGuard>,
     geometry: VolumeGeometry,
+    device: String,
 }
 
 impl VolumeReader {
     /// Opens a Windows volume in read-only mode (requires Administrator privileges).
     pub fn open(letter: char) -> Result<Self> {
-        Self::from_handle(open_raw_volume_handle(letter)?)
+        Self::open_by_guid(&volume_guid(letter)?)
     }
 
     pub(crate) fn open_by_guid(guid: &str) -> Result<Self> {
         // CreateFile opens the volume itself when the GUID path has no trailing backslash.
-        Self::from_handle(open_volume_handle(guid.trim_end_matches(std::path::MAIN_SEPARATOR))?)
+        let device = volume_device(guid)?;
+        let guard = HandleGuard(open_volume_handle(guid.trim_end_matches(std::path::MAIN_SEPARATOR))?);
+        if !device.eq_ignore_ascii_case(&volume_device(guid)?) {
+            return Err(RescueError::SourceChanged("the volume device changed while opening".into()));
+        }
+        Self::from_handle(guard, device)
     }
 
-    fn from_handle(handle: HANDLE) -> Result<Self> {
-        let guard = HandleGuard(handle);
+    fn from_handle(guard: HandleGuard, device: String) -> Result<Self> {
+        let handle = guard.0;
         let geometry = query_geometry(handle)?;
         // The read-only handle can now reach the final sectors. Our length check
         // applies to every request, including its rounded transfer window.
@@ -340,7 +375,7 @@ impl VolumeReader {
             )
         }
         .map_err(native_io_error)?;
-        Ok(Self { handle: Mutex::new(guard), geometry })
+        Ok(Self { handle: Mutex::new(guard), geometry, device })
     }
 }
 
@@ -481,6 +516,10 @@ impl RawReader for VolumeReader {
 
     fn device_sector_size(&self) -> Option<u32> {
         Some(self.sector_size())
+    }
+
+    fn live_volume_device(&self) -> Option<&str> {
+        Some(&self.device)
     }
 
     fn total_size(&self) -> Option<u64> {

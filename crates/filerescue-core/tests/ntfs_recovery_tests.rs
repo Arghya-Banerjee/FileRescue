@@ -33,16 +33,73 @@ fn candidate(scan: &ScanResult, id: usize) -> &DeletedFile {
 }
 
 #[test]
-fn test_validate_output_dir_detects_same_drive() {
-    assert!(is_same_drive(Some('C'), Path::new(r"C:\Recovered")));
-    assert!(!is_same_drive(Some('C'), Path::new(r"D:\Recovered")));
+fn fr005_same_volume_is_blocked_for_the_low_level_writer() {
+    use std::path::{Component, Prefix};
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::{GetVolumeNameForVolumeMountPointW, QueryDosDeviceW};
 
-    let err = validate_output_dir(Some('C'), Path::new(r"C:\Recovered"), false).unwrap_err();
-    assert!(matches!(err, RescueError::InvalidDestination(_)));
+    struct LiveFixture<'a> {
+        image: MemoryReader<'a>,
+        device: String,
+    }
 
-    assert!(validate_output_dir(Some('C'), Path::new(r"C:\Recovered"), true).is_ok());
-    assert!(validate_output_dir(Some('C'), Path::new(r"D:\Recovered"), false).is_ok());
-    assert!(validate_output_dir(None, Path::new(r"C:\Recovered"), false).is_ok());
+    impl RawReader for LiveFixture<'_> {
+        fn sector_size(&self) -> u32 {
+            self.image.sector_size()
+        }
+
+        fn live_volume_device(&self) -> Option<&str> {
+            Some(&self.device)
+        }
+
+        fn total_size(&self) -> Option<u64> {
+            self.image.total_size()
+        }
+
+        fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+            self.image.read_exact_at(offset, buf)
+        }
+    }
+
+    let scratch = ScratchDir::new();
+    let Some(Component::Prefix(prefix)) = scratch.path().components().next() else {
+        panic!("the test temp directory must be on a local drive");
+    };
+    let letter = match prefix.kind() {
+        Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => letter as char,
+        _ => panic!("the test temp directory must be on a local drive"),
+    };
+    let mut drive_root = prefix.as_os_str().to_os_string();
+    drive_root.push(r"\");
+    let plain_root: Vec<u16> = format!("{letter}:\\\0").encode_utf16().collect();
+    let mut guid = [0; 64];
+    unsafe { GetVolumeNameForVolumeMountPointW(PCWSTR(plain_root.as_ptr()), &mut guid) }.unwrap();
+    let len = guid.iter().position(|&c| c == 0).unwrap();
+    let guid = String::from_utf16(&guid[..len]).unwrap();
+    let name: Vec<u16> = guid[4..].trim_end_matches('\\').encode_utf16().chain([0]).collect();
+    let mut device = [0; 1024];
+    assert_ne!(unsafe { QueryDosDeviceW(PCWSTR(name.as_ptr()), Some(&mut device)) }, 0);
+    let len = device.iter().position(|&c| c == 0).unwrap();
+    let device = String::from_utf16(&device[..len]).unwrap();
+    let data = baseline_image();
+    let reader = LiveFixture { image: MemoryReader::new(&data), device };
+    let result = scan(&reader);
+
+    let dest = scratch.path().join("blocked");
+    let guid_dest = Path::new(&guid).join(dest.strip_prefix(Path::new(&drive_root)).unwrap());
+    for path in [&dest, &guid_dest] {
+        assert!(is_same_drive(Some(letter), path));
+        assert!(matches!(
+            validate_output_dir(Some(letter), path, false),
+            Err(RescueError::InvalidDestination(_))
+        ));
+        let error = recover_items(
+            &reader, &[candidate(&result, NOTES_ID)], path, false,
+            &AtomicBool::new(false), |_| {},
+        ).unwrap_err();
+        assert!(error.to_string().contains("explicit approval"), "{error}");
+    }
+    assert!(!dest.exists());
 }
 
 #[test]
@@ -620,10 +677,8 @@ fn fr004_preserves_declared_empty_streams() {
     assert_eq!(fs::metadata(scratch.path().join(NOTES_NAME)).unwrap().len(), 0);
 }
 
-// These tests specify the safe behavior for later roadmap items.
 #[test]
-#[ignore = "FR-005: suffix exhaustion falls back to the occupied output name"]
-fn pending_collision_limit_preserves_existing_output() {
+fn fr005_collision_limit_preserves_existing_output() {
     let image = baseline_image();
     let reader = MemoryReader::new(&image);
     let scan = scan(&reader);
@@ -634,7 +689,7 @@ fn pending_collision_limit_preserves_existing_output() {
         fs::write(scratch.path().join(format!("notes ({suffix}).txt")), b"").unwrap();
     }
 
-    let _outcome = recover_items(
+    let outcome = recover_items(
         &reader,
         &[candidate(&scan, NOTES_ID)],
         scratch.path(),
@@ -648,8 +703,143 @@ fn pending_collision_limit_preserves_existing_output() {
         b"existing output",
         "an occupied output name must never be truncated"
     );
+    let summary = outcome.unwrap();
+    assert_eq!(summary.recovered_files, 0);
+    assert!(summary.failed_items[0].1.contains("9,999"));
 }
 
+
+#[test]
+fn fr005_plans_reserved_names_and_case_file_folder_collisions() {
+    let image = baseline_image();
+    let reader = MemoryReader::new(&image);
+    let result = scan(&reader);
+    let template = candidate(&result, NOTES_ID);
+    let item = |name: &str, path: &str, is_dir: bool| {
+        let mut item = template.clone();
+        item.name = name.into();
+        item.path = path.into();
+        item.is_dir = is_dir;
+        item
+    };
+    let folder = item("Mixed", r"IMG:\Mixed", true);
+    let nested = item("NUL.txt", r"IMG:\Mixed\NUL.txt", false);
+    let file = item("mixed", r"IMG:\mixed", false);
+    let named_stream = item("COM¹.log:stream", r"IMG:\COM¹.log:stream", false);
+    let other_folder = item("MiXeD.", r"IMG:\MiXeD.", true);
+    let scratch = ScratchDir::new();
+
+    let summary = recover_items(
+        &reader, &[&folder, &nested, &file, &named_stream, &other_folder],
+        scratch.path(), true, &AtomicBool::new(false), |_| {},
+    ).unwrap();
+    assert!(summary.failed_items.is_empty(), "{:?}", summary.failed_items);
+    assert_eq!(summary.recovered_dirs, 2);
+    assert_eq!(summary.renamed_items.len(), 4);
+    assert_eq!(fs::read(scratch.path().join(r"Mixed\_NUL.txt")).unwrap(), NOTES);
+    assert_eq!(fs::read(scratch.path().join("mixed (1)")).unwrap(), NOTES);
+    assert_eq!(fs::read(scratch.path().join("_COM¹.log_stream")).unwrap(), NOTES);
+    assert!(scratch.path().join("MiXeD (2)").is_dir());
+}
+
+fn make_junction(base: &Path, link: &str, target: &str) {
+    let output = std::process::Command::new("cmd.exe")
+        .current_dir(base)
+        .args(["/d", "/c", "mklink", "/j", link, target])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+}
+
+#[test]
+fn fr005_rejects_junctions_in_destination_and_avoids_preexisting_output_junction() {
+    let image = baseline_image();
+    let reader = MemoryReader::new(&image);
+    let result = scan(&reader);
+    let notes = candidate(&result, NOTES_ID);
+    let scratch = ScratchDir::new();
+    let root = scratch.path().join("output");
+    let outside = scratch.path().join("outside");
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(&outside).unwrap();
+    make_junction(scratch.path(), r"output\Photos", "outside");
+
+    let error = recover_items(
+        &reader, &[notes], &root.join(r"Photos\new"), true,
+        &AtomicBool::new(false), |_| {},
+    ).unwrap_err();
+    assert!(matches!(error, RescueError::InvalidDestination(_)));
+
+    let summary = recover_items(
+        &reader, &[notes], &root, true, &AtomicBool::new(false), |_| {},
+    ).unwrap();
+    assert!(summary.failed_items.is_empty(), "{:?}", summary.failed_items);
+    assert_eq!(fs::read(root.join(r"Photos (1)\Vacation\notes.txt")).unwrap(), NOTES);
+    assert_eq!(fs::read_dir(outside).unwrap().count(), 0);
+}
+
+#[test]
+fn fr005_late_file_collision_never_truncates_the_winner() {
+    let image = baseline_image();
+    let reader = MemoryReader::new(&image);
+    let result = scan(&reader);
+    let scratch = ScratchDir::new();
+    let path = scratch.path().join(NOTES_NAME);
+    let summary = recover_items(
+        &reader, &[candidate(&result, NOTES_ID)], scratch.path(), false,
+        &AtomicBool::new(false), |_| fs::write(&path, b"other writer").unwrap(),
+    ).unwrap();
+    assert_eq!(summary.recovered_files, 0);
+    assert_eq!(summary.failed_items.len(), 1);
+    assert_eq!(fs::read(path).unwrap(), b"other writer");
+    assert_eq!(fs::read_dir(scratch.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn fr005_late_junction_cannot_redirect_a_planned_folder() {
+    let image = baseline_image();
+    let reader = MemoryReader::new(&image);
+    let result = scan(&reader);
+    let scratch = ScratchDir::new();
+    let root = scratch.path().join("out");
+    let outside = scratch.path().join("outside");
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(&outside).unwrap();
+    let summary = recover_items(
+        &reader, &[candidate(&result, NOTES_ID)], &root, true,
+        &AtomicBool::new(false), |_| make_junction(scratch.path(), r"out\Photos", "outside"),
+    ).unwrap();
+    assert_eq!(summary.recovered_files, 0);
+    assert_eq!(summary.failed_items.len(), 1);
+    assert_eq!(fs::read_dir(outside).unwrap().count(), 0);
+}
+
+#[test]
+fn fr005_plan_keeps_the_selection_root_and_names_after_review() {
+    let scratch = ScratchDir::new();
+    let image = scratch.path().join("fixture.img");
+    fs::write(&image, baseline_image()).unwrap();
+    let cancel = AtomicBool::new(false);
+    let session = std::sync::Arc::new(
+        ScanSession::scan(ScanSource::Image(image), &cancel, |_| {}).unwrap(),
+    );
+    let mut selected = HashSet::from([NOTES_ID as u64]);
+    let destination = scratch.path().join("planned");
+    let plan = session.plan_recovery(&selected, &destination, true).unwrap();
+    selected.insert(PHOTO_ID as u64);
+    assert!(!plan.requires_confirmation());
+    assert_eq!(plan.destination(), destination.as_path());
+    assert_eq!(plan.planned_bytes(), NOTES.len() as u64);
+    assert!(!destination.exists());
+
+    let summary = plan.recover(false, &cancel, |_| {}).unwrap();
+    assert!(summary.failed_items.is_empty(), "{:?}", summary.failed_items);
+    assert_eq!(summary.recovered_files, 1);
+    assert_eq!(fs::read(destination.join(r"Photos\Vacation\notes.txt")).unwrap(), NOTES);
+    assert!(!destination.join(r"Photos\Vacation\big_photo.bin").exists());
+}
+
+// These tests specify the safe behavior for later roadmap items.
 #[test]
 #[ignore = "FR-006: a source read failure leaves the unfinished file at its final path"]
 fn pending_interrupted_export_keeps_final_path_absent() {

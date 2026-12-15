@@ -11,8 +11,9 @@ use std::time::Instant;
 
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
 use filerescue_core::{
-    is_same_drive, list_drives, validate_output_dir, DeletedFile, DriveInfo, RecoveryHealth,
+    list_drives, DeletedFile, DriveInfo, RecoveryHealth,
     RecoveryProgress, RecoverySummary, RescueError, ScanProgress, ScanSession, ScanSource,
+    SessionRecoveryPlan,
 };
 use theme::{
     apply_theme_visuals, configure_typography_and_spacing, lerp_color, paint_acrylic_backdrop,
@@ -88,17 +89,11 @@ fn has_ext(name: &str, exts: &[&str]) -> bool {
     exts.iter().any(|e| ext.eq_ignore_ascii_case(e))
 }
 
-struct RecoveryRequest {
-    session: Arc<ScanSession>,
-    selected_ids: HashSet<u64>,
-    dest_dir: PathBuf,
-    preserve_structure: bool,
-}
-
 enum WorkerEvent {
     ScanProgress(ScanProgress),
     ScanFinished(ScanSession),
     ScanFailed(String),
+    RecoveryApproval(SessionRecoveryPlan),
     RecoveryProgress(RecoveryProgress),
     RecoveryFinished(RecoverySummary),
     RecoveryFailed(String),
@@ -133,7 +128,7 @@ struct FileRescueApp {
 
     // Status / errors
     status_banner: Option<(bool, String)>, // (is_error, message)
-    pending_recovery: Option<RecoveryRequest>,
+    pending_recovery: Option<SessionRecoveryPlan>,
 
     // Background channel & cancellation
     cancel_flag: Arc<AtomicBool>,
@@ -222,6 +217,9 @@ impl FileRescueApp {
     }
 
     fn start_scan(&mut self, ctx: &egui::Context) {
+        if self.scanning || self.recovering || self.pending_recovery.is_some() {
+            return;
+        }
         let Some(source) = self.selected_source.clone() else {
             self.status_banner = Some((true, "Please select a drive or disk image first.".into()));
             return;
@@ -270,49 +268,31 @@ impl FileRescueApp {
             return;
         }
 
-        let same_drive = is_same_drive(session.source_letter(), &dest_dir);
-        let request = RecoveryRequest {
-            session,
-            selected_ids: self.selected_ids.clone(),
-            dest_dir,
-            preserve_structure: self.preserve_structure,
-        };
-        if same_drive {
-            self.pending_recovery = Some(request);
-        } else {
-            self.run_recovery(ctx, request, false);
-        }
+        let selected_ids = self.selected_ids.clone();
+        let preserve_structure = self.preserve_structure;
+        let total_bytes = session.items().iter()
+            .filter(|item| selected_ids.contains(&item.id))
+            .fold(0u64, |sum, item| sum.saturating_add(item.size_bytes));
+        self.run_recovery(ctx, total_bytes, false, move || {
+            session.plan_recovery(&selected_ids, &dest_dir, preserve_structure)
+        });
     }
 
     fn run_recovery(
         &mut self,
         ctx: &egui::Context,
-        request: RecoveryRequest,
-        allow_same_drive: bool,
+        total_bytes: u64,
+        approved: bool,
+        prepare: impl FnOnce() -> Result<SessionRecoveryPlan, RescueError> + Send + 'static,
     ) {
         if self.scanning || self.recovering {
-            return;
-        }
-        let RecoveryRequest {
-            session,
-            selected_ids,
-            dest_dir,
-            preserve_structure,
-        } = request;
-        if let Err(e) = validate_output_dir(session.source_letter(), &dest_dir, allow_same_drive) {
-            self.status_banner = Some((true, e.to_string()));
             return;
         }
 
         self.recovering = true;
         self.recovery_progress = None;
         self.recovery_started_at = Some(Instant::now());
-        self.recovery_total_bytes = session
-            .items()
-            .iter()
-            .filter(|item| selected_ids.contains(&item.id))
-            .map(|item| item.size_bytes)
-            .sum();
+        self.recovery_total_bytes = total_bytes;
         self.last_summary = None;
         self.status_banner = None;
 
@@ -323,18 +303,24 @@ impl FileRescueApp {
         let ctx_clone = ctx.clone();
 
         thread::spawn(move || {
-            let event = match session.recover(
-                &selected_ids,
-                &dest_dir,
-                preserve_structure,
-                &cancel,
-                |progress| {
+            let event = match prepare() {
+                Err(error) => WorkerEvent::RecoveryFailed(error.to_string()),
+                Ok(_) if cancel.load(std::sync::atomic::Ordering::Relaxed) => {
+                    WorkerEvent::RecoveryFinished(RecoverySummary {
+                        cancelled: true,
+                        ..RecoverySummary::default()
+                    })
+                }
+                Ok(plan) if plan.requires_confirmation() && !approved => {
+                    WorkerEvent::RecoveryApproval(plan)
+                }
+                Ok(plan) => match plan.recover(approved, &cancel, |progress| {
                     let _ = tx.send(WorkerEvent::RecoveryProgress(progress));
                     ctx_clone.request_repaint();
+                }) {
+                    Ok(summary) => WorkerEvent::RecoveryFinished(summary),
+                    Err(error) => WorkerEvent::RecoveryFailed(error.to_string()),
                 },
-            ) {
-                Ok(summary) => WorkerEvent::RecoveryFinished(summary),
-                Err(e) => WorkerEvent::RecoveryFailed(e.to_string()),
             };
             let _ = tx.send(event);
             ctx_clone.request_repaint();
@@ -372,6 +358,12 @@ impl FileRescueApp {
                     finished = true;
                     self.status_banner = Some((true, msg));
                 }
+                WorkerEvent::RecoveryApproval(plan) => {
+                    self.recovering = false;
+                    self.recovery_started_at = None;
+                    self.pending_recovery = Some(plan);
+                    finished = true;
+                }
                 WorkerEvent::RecoveryProgress(p) => {
                     self.recovery_progress = Some(p);
                 }
@@ -379,7 +371,7 @@ impl FileRescueApp {
                     self.recovering = false;
                     self.recovery_started_at = None;
                     finished = true;
-                    let msg = format!(
+                    let mut msg = format!(
                         "Recovered {} file(s) and {} folder(s) ({}){}",
                         summary.recovered_files,
                         summary.recovered_dirs,
@@ -390,6 +382,9 @@ impl FileRescueApp {
                             format!(" — {} failed", summary.failed_items.len())
                         }
                     );
+                    if let Some((path, error)) = summary.failed_items.first() {
+                        msg.push_str(&format!("\n{path} — {error}"));
+                    }
                     let has_err = !summary.failed_items.is_empty();
                     self.last_summary = Some(summary);
                     self.status_banner = Some((has_err, msg));
@@ -448,7 +443,7 @@ impl eframe::App for FileRescueApp {
         self.rebuild_filter_if_needed();
 
         let p = apply_theme_visuals(ctx, self.theme_mode);
-        let busy = self.scanning || self.recovering;
+        let busy = self.scanning || self.recovering || self.pending_recovery.is_some();
 
         // Subtle breathing pulse only while scanning or recovering
         let pulse = if busy {
@@ -832,40 +827,6 @@ impl eframe::App for FileRescueApp {
                         .size(14.0)
                         .color(p.text_primary),
                 );
-
-                // Prominent Live Same-Drive Warning
-                if let (Some(ScanSource::Drive(src)), Some(dest)) =
-                    (&self.selected_source, &self.output_dir)
-                {
-                    if is_same_drive(Some(*src), dest) {
-                        ui.add_space(10.0);
-                        egui::Frame::new()
-                            .fill(p.amber_bg)
-                            .stroke(Stroke::new(1.0_f32, p.amber_border))
-                            .corner_radius(12)
-                            .inner_margin(Margin::symmetric(12, 10))
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.label(
-                                    RichText::new(format!(
-                                        "WARNING: Same Drive ({}:\\)",
-                                        src.to_ascii_uppercase()
-                                    ))
-                                    .size(14.0)
-                                    .strong()
-                                    .color(p.amber),
-                                );
-                                ui.add_space(3.0);
-                                ui.label(
-                                    RichText::new(
-                                        "Writing here may overwrite deleted files you are trying to rescue. Use another drive or USB stick if possible.",
-                                    )
-                                    .size(13.0)
-                                    .color(p.text_primary),
-                                );
-                            });
-                    }
-                }
             });
 
         // Bottom Acrylic Action Bar
@@ -1410,14 +1371,11 @@ impl eframe::App for FileRescueApp {
                     });
             });
 
-        // Prominent Warning Dialog when recovering onto the same drive being scanned
-        if self.pending_recovery.is_some() {
+        if let Some(plan) = &self.pending_recovery {
             let mut proceed = false;
             let mut close = false;
 
-            egui::Window::new("Same-Drive Recovery Warning")
-                .collapsible(false)
-                .resizable(false)
+            let modal = egui::Modal::new(egui::Id::new("same_volume_recovery"))
                 .frame(
                     egui::Frame::new()
                         .fill(p.glass_modal)
@@ -1425,9 +1383,8 @@ impl eframe::App for FileRescueApp {
                         .corner_radius(16)
                         .inner_margin(Margin::same(22)),
                 )
-                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                .fixed_size([500.0, 0.0])
                 .show(ctx, |ui| {
+                    ui.set_width(460.0);
                     ui.add_space(4.0);
                     egui::Frame::new()
                         .fill(p.amber_bg)
@@ -1437,7 +1394,7 @@ impl eframe::App for FileRescueApp {
                             ui.set_width(ui.available_width());
                             ui.label(
                                 RichText::new(
-                                    "Warning: Your output folder is on the same drive you are scanning.",
+                                    "Your output folder is on the volume you scanned.",
                                 )
                                 .size(15.5)
                                 .strong()
@@ -1445,9 +1402,10 @@ impl eframe::App for FileRescueApp {
                             );
                         });
                     ui.add_space(12.0);
+                    ui.label(plan.destination().display().to_string());
                     ui.label(
                         RichText::new(
-                            "Writing recovered files to the same drive can overwrite the deleted data you are trying to rescue. If you have a second drive or USB stick, using that is much safer.\n\nIf you only have one drive, you can still proceed, though some files may be overwritten.",
+                            "Writing here can overwrite the deleted data you are trying to recover.",
                         )
                         .size(14.5)
                         .color(p.text_primary),
@@ -1488,10 +1446,10 @@ impl eframe::App for FileRescueApp {
                     });
                 });
 
-            if close || proceed {
-                let request = self.pending_recovery.take();
-                if let (true, Some(request)) = (proceed, request) {
-                    self.run_recovery(ctx, request, true);
+            if close || modal.should_close() {
+                let plan = self.pending_recovery.take();
+                if let (true, Some(plan)) = (proceed, plan) {
+                    self.run_recovery(ctx, plan.planned_bytes(), true, move || Ok(plan));
                 }
             }
         }

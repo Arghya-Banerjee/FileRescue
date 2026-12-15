@@ -3,10 +3,12 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 
 use crate::io::{volume_guid, ImageIdentity};
+use crate::recovery::OutputPlan;
 use crate::{
-    recover_items, scan_ntfs, DeletedFile, ImageFileReader, NtfsBootSector, RawReader,
+    scan_ntfs, DeletedFile, ImageFileReader, NtfsBootSector, RawReader,
     RecoveryProgress, RecoverySummary, RescueError, Result, ScanProgress, ScanResult, VolumeReader,
 };
 
@@ -142,7 +144,18 @@ impl ScanSession {
         }
     }
 
-    /// Resolve selections only against this session and verify the source before creating output.
+    /// Build a read-only destination plan for the selected items from this session.
+    pub fn plan_recovery(
+        self: &Arc<Self>,
+        selected_ids: &HashSet<u64>,
+        dest_dir: &Path,
+        preserve_structure: bool,
+    ) -> Result<SessionRecoveryPlan> {
+        let output = self.prepare_output(selected_ids, dest_dir, preserve_structure)?;
+        Ok(SessionRecoveryPlan { session: Arc::clone(self), output })
+    }
+
+    /// Recover with the default policy, which blocks writes to the live source volume.
     pub fn recover(
         &self,
         selected_ids: &HashSet<u64>,
@@ -151,19 +164,64 @@ impl ScanSession {
         cancel: &AtomicBool,
         on_progress: impl FnMut(RecoveryProgress),
     ) -> Result<RecoverySummary> {
+        let output = self.prepare_output(selected_ids, dest_dir, preserve_structure)?;
+        self.execute(output, false, cancel, on_progress)
+    }
+
+    fn prepare_output(
+        &self,
+        selected_ids: &HashSet<u64>,
+        dest_dir: &Path,
+        preserve_structure: bool,
+    ) -> Result<OutputPlan> {
         self.source.verify()?;
-        let items: Vec<_> = self
-            .items()
-            .iter()
-            .filter(|item| selected_ids.contains(&item.id))
-            .collect();
-        recover_items(
-            self.source.reader(),
-            &items,
-            dest_dir,
-            preserve_structure,
-            cancel,
-            on_progress,
+        let items = self.items().iter().enumerate().filter(|(_, item)| {
+            selected_ids.contains(&item.id)
+        });
+        OutputPlan::new(self.source.reader(), items, dest_dir, preserve_structure)
+    }
+
+    fn execute(
+        &self,
+        output: OutputPlan,
+        allow_same_volume: bool,
+        cancel: &AtomicBool,
+        on_progress: impl FnMut(RecoveryProgress),
+    ) -> Result<RecoverySummary> {
+        self.source.verify()?;
+        output.recover(
+            self.source.reader(), |index| &self.items()[index], allow_same_volume,
+            cancel, on_progress,
         )
+    }
+}
+
+/// A single-use recovery plan bound to the scan, selection, output names and open destination.
+pub struct SessionRecoveryPlan {
+    session: Arc<ScanSession>,
+    output: OutputPlan,
+}
+
+impl SessionRecoveryPlan {
+    pub fn requires_confirmation(&self) -> bool {
+        self.output.requires_confirmation()
+    }
+
+    pub fn destination(&self) -> &Path {
+        self.output.destination()
+    }
+
+    pub fn planned_bytes(&self) -> u64 {
+        self.output.planned_bytes()
+    }
+
+    /// Execute this exact plan. Pass approval only after reviewing this plan's destination.
+    pub fn recover(
+        self,
+        allow_same_volume: bool,
+        cancel: &AtomicBool,
+        on_progress: impl FnMut(RecoveryProgress),
+    ) -> Result<RecoverySummary> {
+        self.session.execute(self.output, allow_same_volume, cancel, on_progress)
     }
 }
