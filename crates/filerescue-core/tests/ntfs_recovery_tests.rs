@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use filerescue_core::{
     is_same_drive, list_drives, recover_items, recover_items_with_mode, scan_ntfs, validate_output_dir,
     DataSource, DeletedFile, ExtentSource, ImageFileReader, RawReader, RecoveryHealth, RecoveryMode,
-    RecoveryStatus, RescueError, Result, ScanResult,
+    RecoveryStatus, RescueError, Result, ScanResult, ScanStage,
     ScanSession, ScanSource, StreamExtent, VolumeReader,
 };
 
@@ -259,8 +259,12 @@ fn test_recovery_keeps_open_reader_if_path_changes_after_validation() {
     let ids = HashSet::from([PHOTO_ID as u64]);
     let out = scratch.path().join("out");
 
+    let mut replaced = false;
     let summary = session.recover(&ids, &out, false, &cancel, |_| {
-        replace_image(&image_path, &scratch.path().join("previous.img"));
+        if !replaced {
+            replace_image(&image_path, &scratch.path().join("previous.img"));
+            replaced = true;
+        }
     }).unwrap();
     assert_eq!(summary.recovered_files, 1);
     assert_eq!(fs::read(out.join(PHOTO_NAME)).unwrap(), photo_payload());
@@ -290,8 +294,8 @@ fn fr003_rejects_bad_boot_geometry_before_reading_mft() {
         image[offset..offset + value.len()].copy_from_slice(value);
         let mut reader = MemoryReader::new(&image);
         reader.unreadable = Some(SECTOR_SIZE..image.len());
-        let err = scan_ntfs(&reader, SOURCE_ROOT, &AtomicBool::new(false), |_| {
-            panic!("MFT scan started with invalid boot geometry")
+        let err = scan_ntfs(&reader, SOURCE_ROOT, &AtomicBool::new(false), |progress| {
+            assert_eq!(progress.stage, ScanStage::Preparing, "MFT scan started with invalid boot geometry");
         }).unwrap_err();
         assert!(matches!(err, RescueError::InvalidFilesystem(_)), "boot byte {offset}: {err}");
     }
@@ -360,8 +364,8 @@ fn fr003_checks_mft_size_vcn_and_physical_volume_bounds() {
     ] {
         let mut image = baseline.clone();
         image[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
-        let err = scan_ntfs(&MemoryReader::new(&image), SOURCE_ROOT, &AtomicBool::new(false), |_| {
-            panic!("MFT scan started with invalid metadata")
+        let err = scan_ntfs(&MemoryReader::new(&image), SOURCE_ROOT, &AtomicBool::new(false), |progress| {
+            assert_eq!(progress.stage, ScanStage::Preparing, "MFT scan started with invalid metadata");
         }).unwrap_err();
         assert!(matches!(err, RescueError::InvalidFilesystem(_)), "metadata byte {offset}: {err}");
     }
@@ -792,7 +796,11 @@ fn fr005_late_file_collision_never_truncates_the_winner() {
     let path = scratch.path().join(NOTES_NAME);
     let summary = recover_items(
         &reader, &[candidate(&result, NOTES_ID)], scratch.path(), false,
-        &AtomicBool::new(false), |_| fs::write(&path, b"other writer").unwrap(),
+        &AtomicBool::new(false), |progress| {
+            if progress.bytes_written == 0 && progress.items_finished == 0 {
+                fs::write(&path, b"other writer").unwrap();
+            }
+        },
     ).unwrap();
     assert_eq!(summary.recovered_files, 0);
     assert_eq!(summary.failed_items.len(), 1);
@@ -812,7 +820,11 @@ fn fr005_late_junction_cannot_redirect_a_planned_folder() {
     fs::create_dir(&outside).unwrap();
     let summary = recover_items(
         &reader, &[candidate(&result, NOTES_ID)], &root, true,
-        &AtomicBool::new(false), |_| make_junction(scratch.path(), r"out\Photos", "outside"),
+        &AtomicBool::new(false), |progress| {
+            if progress.items_finished == 0 {
+                make_junction(scratch.path(), r"out\Photos", "outside");
+            }
+        },
     ).unwrap();
     assert_eq!(summary.recovered_files, 0);
     assert_eq!(summary.failed_items.len(), 1);
@@ -896,6 +908,7 @@ fn fr006_salvage_publishes_only_the_readable_prefix() {
     assert!(!scratch.path().join(LARGE_NAME).exists());
     assert_eq!(summary.recovered_files, 0);
     assert_eq!(summary.total_bytes_written, 0);
+    assert_eq!(summary.bytes_committed, FIRST_CHUNK as u64);
 }
 
 #[test]
@@ -950,8 +963,7 @@ fn fr006_cancellation_prevents_publish_and_marks_remaining_items() {
 }
 
 #[test]
-#[ignore = "FR-007: cancellation is checked before publication but does not stop the next chunk read"]
-fn pending_cancel_during_only_file_stops_before_publish() {
+fn fr007_cancel_during_read_stops_before_writing_or_reading_again() {
     let image = large_file_image();
     let scan = scan(&MemoryReader::new(&image));
     let scratch = ScratchDir::new();
@@ -977,5 +989,115 @@ fn pending_cancel_during_only_file_stops_before_publish() {
     assert!(cancel.load(Ordering::Relaxed), "the fixture did not request cancellation");
     assert!(summary.cancelled, "cancellation was ignored during the only file");
     assert_eq!(summary.recovered_files, 0);
-    assert!(!scratch.path().join(LARGE_NAME).exists());
+    assert_eq!(summary.bytes_handled, FIRST_CHUNK as u64);
+    assert_eq!(summary.bytes_written, 0);
+    assert_eq!(summary.bytes_committed, 0);
+    assert_eq!(fs::read_dir(scratch.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn fr007_cancel_after_staged_chunk_discards_it_in_salvage_mode() {
+    let image = large_file_image();
+    let result = scan(&MemoryReader::new(&image));
+    let scratch = ScratchDir::new();
+    let cancel = AtomicBool::new(false);
+    let check_read = |offset| assert_eq!(offset, LARGE_OFFSET as u64, "started another source read");
+    let mut reader = MemoryReader::new(&image);
+    reader.before_read = Some(&check_read);
+
+    let summary = recover_items_with_mode(
+        &reader, &[candidate(&result, PHOTO_ID)], scratch.path(), false, RecoveryMode::SalvageReadablePrefix,
+        &cancel, |progress| {
+            if progress.bytes_written != 0 {
+                assert_eq!(progress.bytes_written, FIRST_CHUNK as u64);
+                assert_eq!(progress.bytes_committed, 0);
+                cancel.store(true, Ordering::Relaxed);
+            }
+        },
+    ).unwrap();
+    assert!(matches!(&summary.outcomes[0].status, RecoveryStatus::Cancelled));
+    assert_eq!(summary.bytes_written, FIRST_CHUNK as u64);
+    assert_eq!(summary.bytes_committed, 0);
+    assert_eq!(fs::read_dir(scratch.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn fr007_progress_distinguishes_discarded_writes_and_later_commits() {
+    let image = large_file_image();
+    let result = scan(&MemoryReader::new(&image));
+    let baseline = baseline_image();
+    let baseline_result = scan(&MemoryReader::new(&baseline));
+    let notes = candidate(&baseline_result, NOTES_ID);
+    let scratch = ScratchDir::new();
+    let mut reader = MemoryReader::new(&image);
+    reader.unreadable = Some(SECOND_CHUNK_OFFSET..SECOND_CHUNK_OFFSET + SECTOR_SIZE);
+    let mut updates = Vec::new();
+    let summary = recover_items(
+        &reader, &[candidate(&result, PHOTO_ID), notes], scratch.path(), false,
+        &AtomicBool::new(false), |progress| updates.push(progress),
+    ).unwrap();
+    assert!(updates.iter().any(|progress| progress.items_finished == 1
+        && progress.bytes_written == FIRST_CHUNK as u64 && progress.bytes_committed == 0));
+    let last = updates.last().unwrap();
+    assert_eq!(last.items_finished, 2);
+    assert_eq!(last.bytes_handled, FIRST_CHUNK as u64 + NOTES.len() as u64);
+    assert_eq!(last.bytes_written, last.bytes_handled);
+    assert_eq!(last.bytes_committed, NOTES.len() as u64);
+    assert_eq!(summary.bytes_written, last.bytes_written);
+    assert_eq!(summary.bytes_committed, last.bytes_committed);
+    assert!(matches!(&summary.outcomes[0].status, RecoveryStatus::Failed { .. }));
+    assert!(matches!(&summary.outcomes[1].status, RecoveryStatus::Complete { .. }));
+    assert_eq!(fs::read(scratch.path().join(NOTES_NAME)).unwrap().as_slice(), NOTES);
+    assert_eq!(fs::read_dir(scratch.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn fr007_scan_cancels_during_preparation_and_before_bitmap_io() {
+    use std::sync::atomic::AtomicUsize;
+
+    let image = baseline_image();
+    for (stage, expected_reads) in [(ScanStage::Preparing, 0), (ScanStage::ReadingBitmap, 2)] {
+        let reads = AtomicUsize::new(0);
+        let count_read = |_| { reads.fetch_add(1, Ordering::Relaxed); };
+        let mut reader = MemoryReader::new(&image);
+        reader.before_read = Some(&count_read);
+        let cancel = AtomicBool::new(false);
+        let result = scan_ntfs(&reader, SOURCE_ROOT, &cancel, |progress| {
+            if progress.stage == stage {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        });
+        assert!(matches!(&result, Err(RescueError::Cancelled)), "{stage:?}: {result:?}");
+        assert_eq!(reads.load(Ordering::Relaxed), expected_reads);
+    }
+}
+
+#[test]
+fn fr007_scan_stops_after_an_inflight_mft_read_or_before_path_resolution() {
+    let image = baseline_image();
+    for stage in [ScanStage::ReadingRecords, ScanStage::ResolvingPaths] {
+        let cancel = AtomicBool::new(false);
+        let mft_read_armed = AtomicBool::new(false);
+        let interrupt_read = |_| {
+            if mft_read_armed.load(Ordering::Relaxed) {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        };
+        let mut reader = MemoryReader::new(&image);
+        reader.before_read = Some(&interrupt_read);
+        let mut records = 0;
+        let result = scan_ntfs(&reader, SOURCE_ROOT, &cancel, |progress| {
+            records = progress.records_scanned;
+            if progress.stage == stage {
+                if stage == ScanStage::ReadingRecords {
+                    mft_read_armed.store(true, Ordering::Relaxed);
+                } else {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+            }
+        }).unwrap();
+        assert!(result.cancelled, "{stage:?}");
+        assert!(result.deleted_items.is_empty(), "{stage:?}");
+        assert_eq!(records, if stage == ScanStage::ReadingRecords { 0 } else { 32 });
+    }
 }

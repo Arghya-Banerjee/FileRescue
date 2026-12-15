@@ -7,13 +7,13 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
 use filerescue_core::{
     list_drives, DeletedFile, DriveInfo, RecoveryHealth, RecoveryMode,
     RecoveryProgress, RecoveryStatus, RecoverySummary, RescueError, ScanProgress, ScanSession, ScanSource,
-    SessionRecoveryPlan,
+    ScanStage, SessionRecoveryPlan,
 };
 use theme::{
     apply_theme_visuals, configure_typography_and_spacing, lerp_color, paint_acrylic_backdrop,
@@ -35,7 +35,7 @@ fn main() -> eframe::Result<()> {
         Box::new(|cc| {
             configure_typography_and_spacing(&cc.egui_ctx);
             apply_theme_visuals(&cc.egui_ctx, ThemeMode::System);
-            Ok(Box::new(FileRescueApp::new()))
+            Ok(Box::new(FileRescueApp::new(list_drives())))
         }),
     )
 }
@@ -92,11 +92,29 @@ fn has_ext(name: &str, exts: &[&str]) -> bool {
 enum WorkerEvent {
     ScanProgress(ScanProgress),
     ScanFinished(ScanSession),
+    ScanCancelled,
     ScanFailed(String),
     RecoveryApproval(SessionRecoveryPlan),
     RecoveryProgress(RecoveryProgress),
     RecoveryFinished(RecoverySummary),
     RecoveryFailed(String),
+}
+
+enum BannerKind {
+    Success,
+    Error,
+    Cancelled,
+}
+
+fn send_progress(
+    tx: &mpsc::Sender<WorkerEvent>, ctx: &egui::Context, next_update: &mut Instant, event: WorkerEvent,
+) {
+    let now = Instant::now();
+    if now >= *next_update {
+        *next_update = now + Duration::from_millis(50);
+        let _ = tx.send(event);
+        ctx.request_repaint();
+    }
 }
 
 struct FileRescueApp {
@@ -124,11 +142,11 @@ struct FileRescueApp {
     recovering: bool,
     recovery_progress: Option<RecoveryProgress>,
     recovery_started_at: Option<Instant>,
-    recovery_total_bytes: u64,
     last_summary: Option<RecoverySummary>,
+    recovery_issues: Vec<String>,
 
     // Status / errors
-    status_banner: Option<(bool, String)>, // (is_error, message)
+    status_banner: Option<(BannerKind, String)>,
     pending_recovery: Option<SessionRecoveryPlan>,
 
     // Background channel & cancellation
@@ -137,8 +155,7 @@ struct FileRescueApp {
 }
 
 impl FileRescueApp {
-    fn new() -> Self {
-        let drives = list_drives();
+    fn new(drives: Vec<DriveInfo>) -> Self {
         let selected_source = drives.first().map(|d| ScanSource::Drive(d.letter));
         Self {
             theme_mode: ThemeMode::System,
@@ -159,8 +176,8 @@ impl FileRescueApp {
             recovering: false,
             recovery_progress: None,
             recovery_started_at: None,
-            recovery_total_bytes: 0,
             last_summary: None,
+            recovery_issues: Vec::new(),
             status_banner: None,
             pending_recovery: None,
             cancel_flag: Arc::new(AtomicBool::new(false)),
@@ -187,6 +204,7 @@ impl FileRescueApp {
         self.filters_dirty = true;
         self.pending_recovery = None;
         self.last_summary = None;
+        self.recovery_issues.clear();
         self.status_banner = None;
     }
 
@@ -223,7 +241,7 @@ impl FileRescueApp {
             return;
         }
         let Some(source) = self.selected_source.clone() else {
-            self.status_banner = Some((true, "Please select a drive or disk image first.".into()));
+            self.status_banner = Some((BannerKind::Error, "Please select a drive or disk image first.".into()));
             return;
         };
 
@@ -232,24 +250,24 @@ impl FileRescueApp {
 
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel_flag = cancel.clone();
-        let (tx, rx) = mpsc::channel();
-        self.rx = Some(rx);
-        let ctx_clone = ctx.clone();
-
-        thread::spawn(move || {
-            let event = match ScanSession::scan(source, &cancel, |progress| {
-                let _ = tx.send(WorkerEvent::ScanProgress(progress));
-                ctx_clone.request_repaint();
+        self.launch_worker(ctx, move |tx, ctx| {
+            let mut next_update = Instant::now();
+            let mut stage = None;
+            match ScanSession::scan(source, &cancel, |progress| {
+                if stage != Some(progress.stage) {
+                    stage = Some(progress.stage);
+                    next_update = Instant::now();
+                }
+                send_progress(tx, ctx, &mut next_update, WorkerEvent::ScanProgress(progress));
             }) {
                 Ok(session) => WorkerEvent::ScanFinished(session),
+                Err(RescueError::Cancelled) => WorkerEvent::ScanCancelled,
                 Err(RescueError::AccessDenied) => WorkerEvent::ScanFailed(
                     "Access denied. Please restart FileRescue as Administrator to read raw drives."
                         .into(),
                 ),
                 Err(e) => WorkerEvent::ScanFailed(e.to_string()),
-            };
-            let _ = tx.send(event);
-            ctx_clone.request_repaint();
+            }
         });
     }
 
@@ -261,12 +279,12 @@ impl FileRescueApp {
             return;
         };
         let Some(dest_dir) = self.output_dir.clone() else {
-            self.status_banner = Some((true, "Please choose an output folder first.".into()));
+            self.status_banner = Some((BannerKind::Error, "Please choose an output folder first.".into()));
             return;
         };
         if self.selected_ids.is_empty() {
             self.status_banner =
-                Some((true, "No files or folders are checked for recovery.".into()));
+                Some((BannerKind::Error, "No files or folders are checked for recovery.".into()));
             return;
         }
 
@@ -277,10 +295,7 @@ impl FileRescueApp {
         } else {
             RecoveryMode::CompleteOnly
         };
-        let total_bytes = session.items().iter()
-            .filter(|item| selected_ids.contains(&item.id))
-            .fold(0u64, |sum, item| sum.saturating_add(item.size_bytes));
-        self.run_recovery(ctx, total_bytes, false, move || {
+        self.run_recovery(ctx, false, move || {
             session.plan_recovery_with_mode(&selected_ids, &dest_dir, preserve_structure, mode)
         });
     }
@@ -288,7 +303,6 @@ impl FileRescueApp {
     fn run_recovery(
         &mut self,
         ctx: &egui::Context,
-        total_bytes: u64,
         approved: bool,
         prepare: impl FnOnce() -> Result<SessionRecoveryPlan, RescueError> + Send + 'static,
     ) {
@@ -299,47 +313,70 @@ impl FileRescueApp {
         self.recovering = true;
         self.recovery_progress = None;
         self.recovery_started_at = Some(Instant::now());
-        self.recovery_total_bytes = total_bytes;
         self.last_summary = None;
+        self.recovery_issues.clear();
         self.status_banner = None;
 
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel_flag = cancel.clone();
-        let (tx, rx) = mpsc::channel();
-        self.rx = Some(rx);
-        let ctx_clone = ctx.clone();
-
-        thread::spawn(move || {
-            let event = match prepare() {
-                Err(error) => WorkerEvent::RecoveryFailed(error.to_string()),
-                Ok(_) if cancel.load(std::sync::atomic::Ordering::Relaxed) => {
-                    WorkerEvent::RecoveryFinished(RecoverySummary {
-                        cancelled: true,
-                        ..RecoverySummary::default()
-                    })
-                }
+        self.launch_worker(ctx, move |tx, ctx| {
+            let mut next_update = Instant::now();
+            match prepare() {
                 Ok(plan) if plan.requires_confirmation() && !approved => {
                     WorkerEvent::RecoveryApproval(plan)
                 }
                 Ok(plan) => match plan.recover(approved, &cancel, |progress| {
-                    let _ = tx.send(WorkerEvent::RecoveryProgress(progress));
-                    ctx_clone.request_repaint();
+                    send_progress(tx, ctx, &mut next_update, WorkerEvent::RecoveryProgress(progress));
                 }) {
                     Ok(summary) => WorkerEvent::RecoveryFinished(summary),
                     Err(error) => WorkerEvent::RecoveryFailed(error.to_string()),
                 },
-            };
-            let _ = tx.send(event);
-            ctx_clone.request_repaint();
+                Err(error) => WorkerEvent::RecoveryFailed(error.to_string()),
+            }
         });
     }
 
+    fn launch_worker(
+        &mut self,
+        ctx: &egui::Context,
+        work: impl FnOnce(&mpsc::Sender<WorkerEvent>, &egui::Context) -> WorkerEvent + Send + 'static,
+    ) {
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        match thread::Builder::new().spawn(move || {
+            let event = work(&tx, &ctx);
+            let _ = tx.send(event);
+            ctx.request_repaint();
+        }) {
+            Ok(_) => self.rx = Some(rx),
+            Err(error) => self.worker_failed(format!("The background job could not start ({error}).")),
+        }
+    }
+
+    fn worker_failed(&mut self, message: String) {
+        self.rx = None;
+        self.scanning = false;
+        self.recovering = false;
+        self.recovery_started_at = None;
+        self.status_banner = Some((BannerKind::Error, message));
+    }
+
     fn poll_worker(&mut self) {
-        let Some(rx) = &self.rx else {
+        let Some(rx) = self.rx.take() else {
             return;
         };
-        let mut finished = false;
-        while let Ok(ev) = rx.try_recv() {
+        loop {
+            let ev = match rx.try_recv() {
+                Ok(event) => event,
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.rx = Some(rx);
+                    return;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.worker_failed("The background job ended before reporting a result.".into());
+                    return;
+                }
+            };
             match ev {
                 WorkerEvent::ScanProgress(p) => {
                     self.scan_progress = Some(p);
@@ -350,26 +387,21 @@ impl FileRescueApp {
                     let cancelled = session.cancelled();
                     self.session = Some(Arc::new(session));
                     self.filters_dirty = true;
-                    finished = true;
-                    self.status_banner = Some((
-                        false,
-                        if cancelled {
-                            format!("Scan cancelled. Found {count} deleted items so far.")
-                        } else {
-                            format!("Scan complete. Found {count} deleted items.")
-                        },
-                    ));
+                    self.status_banner = Some(if cancelled {
+                        (BannerKind::Cancelled, format!("Scan cancelled. {count} deleted items were ready to show."))
+                    } else {
+                        (BannerKind::Success, format!("Scan complete. Found {count} deleted items."))
+                    });
+                    return;
                 }
-                WorkerEvent::ScanFailed(msg) => {
+                WorkerEvent::ScanCancelled => {
                     self.scanning = false;
-                    finished = true;
-                    self.status_banner = Some((true, msg));
+                    self.status_banner = Some((BannerKind::Cancelled, "Scan cancelled.".into()));
+                    return;
                 }
-                WorkerEvent::RecoveryApproval(plan) => {
-                    self.recovering = false;
-                    self.recovery_started_at = None;
-                    self.pending_recovery = Some(plan);
-                    finished = true;
+                WorkerEvent::ScanFailed(msg) | WorkerEvent::RecoveryFailed(msg) => {
+                    self.worker_failed(msg);
+                    return;
                 }
                 WorkerEvent::RecoveryProgress(p) => {
                     self.recovery_progress = Some(p);
@@ -377,52 +409,54 @@ impl FileRescueApp {
                 WorkerEvent::RecoveryFinished(summary) => {
                     self.recovering = false;
                     self.recovery_started_at = None;
-                    finished = true;
                     let (mut partial, mut failed, mut skipped, mut cancelled) = (0, 0, 0, 0);
-                    let mut first_issue = None;
                     for outcome in &summary.outcomes {
                         match &outcome.status {
                             RecoveryStatus::Complete { .. } => {}
                             RecoveryStatus::Partial { path, bytes, reason } => {
                                 partial += 1;
-                                first_issue.get_or_insert_with(|| {
-                                    format!("{} saved as {} ({}) — {reason}", outcome.source_path,
-                                        path.display(), format_bytes(*bytes))
-                                });
+                                self.recovery_issues.push(format!("Partial · {} saved as {} ({}) — {reason}",
+                                    outcome.source_path, path.display(), format_bytes(*bytes)));
                             }
-                            RecoveryStatus::Failed { reason } | RecoveryStatus::Skipped { reason } => {
-                                if matches!(&outcome.status, RecoveryStatus::Failed { .. }) {
-                                    failed += 1;
-                                } else {
-                                    skipped += 1;
-                                }
-                                first_issue.get_or_insert_with(|| format!("{} — {reason}", outcome.source_path));
+                            RecoveryStatus::Failed { reason } => {
+                                failed += 1;
+                                self.recovery_issues.push(format!("Failed · {} — {reason}", outcome.source_path));
+                            }
+                            RecoveryStatus::Skipped { reason } => {
+                                skipped += 1;
+                                self.recovery_issues.push(format!("Skipped · {} — {reason}", outcome.source_path));
                             }
                             RecoveryStatus::Cancelled => cancelled += 1,
                         }
                     }
-                    let mut msg = format!(
-                        "Recovered {} file(s) and {} folder(s) ({}) · {partial} partial · {failed} failed · {skipped} skipped · {cancelled} cancelled",
-                        summary.recovered_files, summary.recovered_dirs, format_bytes(summary.total_bytes_written),
+                    let (kind, title) = if summary.cancelled {
+                        (BannerKind::Cancelled, "Recovery cancelled")
+                    } else if failed + skipped + partial != 0 {
+                        (BannerKind::Error, "Recovery finished with issues")
+                    } else {
+                        (BannerKind::Success, "Recovery complete")
+                    };
+                    let msg = format!(
+                        "{title} · {} files · {} folders · {partial} partial · {failed} failed · {skipped} skipped · {cancelled} cancelled\n{} handled · {} written · {} committed",
+                        summary.recovered_files, summary.recovered_dirs,
+                        format_bytes(summary.bytes_handled), format_bytes(summary.bytes_written),
+                        format_bytes(summary.bytes_committed),
                     );
-                    if let Some(detail) = first_issue {
-                        msg.push('\n');
-                        msg.push_str(&detail);
-                    }
-                    let has_err = failed + skipped + partial != 0;
                     self.last_summary = Some(summary);
-                    self.status_banner = Some((has_err, msg));
+                    self.status_banner = Some((kind, msg));
+                    return;
                 }
-                WorkerEvent::RecoveryFailed(msg) => {
+                WorkerEvent::RecoveryApproval(plan) => {
                     self.recovering = false;
                     self.recovery_started_at = None;
-                    finished = true;
-                    self.status_banner = Some((true, msg));
+                    if self.cancel_flag.load(Ordering::Relaxed) {
+                        self.status_banner = Some((BannerKind::Cancelled, "Recovery cancelled.".into()));
+                    } else {
+                        self.pending_recovery = Some(plan);
+                    }
+                    return;
                 }
             }
-        }
-        if finished {
-            self.rx = None;
         }
     }
 
@@ -468,6 +502,7 @@ impl eframe::App for FileRescueApp {
 
         let p = apply_theme_visuals(ctx, self.theme_mode);
         let busy = self.scanning || self.recovering || self.pending_recovery.is_some();
+        let cancelling = self.cancel_flag.load(Ordering::Relaxed);
 
         // Subtle breathing pulse only while scanning or recovering
         let pulse = if busy {
@@ -737,7 +772,9 @@ impl eframe::App for FileRescueApp {
                         ui.available_width()
                     };
                     let scan_btn = egui::Button::new(
-                        RichText::new(if self.scanning {
+                        RichText::new(if self.scanning && cancelling {
+                            "Cancelling scan..."
+                        } else if self.scanning {
                             "Scanning..."
                         } else {
                             "Scan for Deleted Files"
@@ -768,7 +805,7 @@ impl eframe::App for FileRescueApp {
                         .stroke(Stroke::NONE)
                         .corner_radius(10)
                         .min_size(Vec2::new(86.0, 42.0));
-                        if ui.add(cancel_btn).clicked() {
+                        if ui.add_enabled(!cancelling, cancel_btn).clicked() {
                             self.cancel_flag.store(true, Ordering::Relaxed);
                         }
                     }
@@ -777,26 +814,20 @@ impl eframe::App for FileRescueApp {
                 if let Some(prog) = &self.scan_progress {
                     if self.scanning {
                         ui.add_space(8.0);
-                        let frac = if prog.total_records > 0 {
-                            (prog.records_scanned as f32 / prog.total_records as f32).clamp(0.0, 1.0)
-                        } else {
-                            0.0
-                        };
-                        ui.add(
-                            egui::ProgressBar::new(frac)
-                                .desired_height(18.0)
-                                .show_percentage()
-                                .animate(true),
-                        );
-                        ui.add_space(3.0);
-                        ui.label(
-                            RichText::new(format!(
+                        let stage = match prog.stage {
+                            ScanStage::Preparing => "Checking NTFS geometry".into(),
+                            ScanStage::ReadingBitmap => "Reading allocation bitmap".into(),
+                            ScanStage::ResolvingPaths => "Resolving paths and checking allocation".into(),
+                            ScanStage::ReadingRecords => {
+                                let frac = prog.records_scanned as f32 / prog.total_records.max(1) as f32;
+                                ui.add(egui::ProgressBar::new(frac).desired_height(18.0).show_percentage());
+                                format!(
                                 "Records: {} / {}   |   Found: {}",
                                 prog.records_scanned, prog.total_records, prog.deleted_found
-                            ))
-                            .size(13.0)
-                            .color(p.text_secondary),
-                        );
+                                )
+                            }
+                        };
+                        ui.label(RichText::new(stage).size(13.0).color(p.text_secondary));
                     }
                 }
 
@@ -936,7 +967,7 @@ impl eframe::App for FileRescueApp {
                 });
             });
 
-        // Full-Width Recovery Progress & ETA Panel (visible while recovering)
+        // Recovery progress while the worker is active.
         if self.recovering {
             egui::TopBottomPanel::bottom("recovery_progress_bar")
                 .show_separator_line(false)
@@ -946,66 +977,19 @@ impl eframe::App for FileRescueApp {
                         .inner_margin(Margin::symmetric(20, 12)),
                 )
                 .show(ctx, |ui| {
-                    let (frac, current_idx, total_items, current_name, bytes_done) =
-                        if let Some(prog) = &self.recovery_progress {
-                            let by_bytes = if self.recovery_total_bytes > 0 {
-                                Some(
-                                    (prog.bytes_written as f32 / self.recovery_total_bytes as f32)
-                                        .clamp(0.0, 1.0),
-                                )
-                            } else {
-                                None
-                            };
-                            let by_items = if prog.total_items > 0 {
-                                (prog.current_index as f32 / prog.total_items as f32)
-                                    .clamp(0.0, 1.0)
-                            } else {
-                                0.0
-                            };
-                            (
-                                by_bytes.unwrap_or(by_items),
-                                prog.current_index,
-                                prog.total_items,
-                                prog.current_name.as_str(),
-                                prog.bytes_written,
-                            )
-                        } else {
-                            (0.0, 0, self.selected_ids.len(), "Preparing recovery...", 0)
-                        };
-
-                    let pct = (frac * 100.0).round() as u32;
+                    let progress = self.recovery_progress.as_ref();
+                    let frac = progress.map_or(0.0, recovery_fraction);
                     let elapsed_secs = self
                         .recovery_started_at
                         .map(|t| t.elapsed().as_secs_f32())
                         .unwrap_or(0.0);
 
-                    let eta_text = if frac > 0.02 && elapsed_secs > 0.5 {
-                        let remaining = (elapsed_secs * (1.0 - frac) / frac).max(0.0);
-                        format!(
-                            "Elapsed: {}   •   Time left: ~{}",
-                            format_duration(elapsed_secs),
-                            format_duration(remaining)
-                        )
-                    } else {
-                        format!("Elapsed: {}   •   Estimating time left...", format_duration(elapsed_secs))
-                    };
-
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new(format!("Recovering Files — {pct}%"))
+                            RichText::new(if cancelling { "Cancelling recovery..." } else { "Recovering Files" })
                                 .size(15.0)
                                 .strong()
                                 .color(p.emerald),
-                        );
-                        ui.add_space(10.0);
-                        ui.label(
-                            RichText::new(format!(
-                                "{current_idx} / {total_items}  ({} / {})  —  {current_name}",
-                                format_bytes(bytes_done),
-                                format_bytes(self.recovery_total_bytes)
-                            ))
-                            .size(13.5)
-                            .color(p.text_secondary),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let cancel_rec_btn = egui::Button::new(
@@ -1018,18 +1002,27 @@ impl eframe::App for FileRescueApp {
                             .stroke(Stroke::NONE)
                             .corner_radius(8)
                             .min_size(Vec2::new(132.0, 30.0));
-                            if ui.add(cancel_rec_btn).clicked() {
+                            if ui.add_enabled(!cancelling, cancel_rec_btn).clicked() {
                                 self.cancel_flag.store(true, Ordering::Relaxed);
                             }
                             ui.add_space(12.0);
                             ui.label(
-                                RichText::new(eta_text)
+                                RichText::new(format!("Elapsed {}", format_duration(elapsed_secs)))
                                     .size(13.5)
                                     .strong()
                                     .color(p.text_primary),
                             );
                         });
                     });
+                    if let Some(progress) = progress {
+                        ui.label(format!("{} / {} items finished · {} handled · {} written · {} committed",
+                            progress.items_finished, progress.total_items, format_bytes(progress.bytes_handled),
+                            format_bytes(progress.bytes_written), format_bytes(progress.bytes_committed)));
+                        ui.add(egui::Label::new(progress.current_name.as_str()).truncate())
+                            .on_hover_text(progress.current_name.as_str());
+                    } else {
+                        ui.label("Preparing recovery...");
+                    }
                     ui.add_space(6.0);
                     ui.add(
                         egui::ProgressBar::new(frac)
@@ -1050,11 +1043,11 @@ impl eframe::App for FileRescueApp {
             )
             .show(ctx, |ui| {
                 // Status Banner
-                if let Some((is_err, msg)) = &self.status_banner {
-                    let (fill, text_c) = if *is_err {
-                        (p.danger_bg, p.danger)
-                    } else {
-                        (p.emerald_soft, p.emerald_hover)
+                if let Some((kind, msg)) = &self.status_banner {
+                    let (fill, text_c) = match kind {
+                        BannerKind::Success => (p.emerald_soft, p.emerald_hover),
+                        BannerKind::Error => (p.danger_bg, p.danger),
+                        BannerKind::Cancelled => (p.amber_bg, p.amber),
                     };
                     egui::Frame::new()
                         .fill(fill)
@@ -1063,6 +1056,18 @@ impl eframe::App for FileRescueApp {
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.label(RichText::new(msg).size(14.5).strong().color(text_c));
+                            if !self.recovery_issues.is_empty() {
+                                ui.collapsing("File details", |ui| {
+                                    let row_height = ui.text_style_height(&egui::TextStyle::Body);
+                                    egui::ScrollArea::vertical().max_height(144.0)
+                                        .show_rows(ui, row_height, self.recovery_issues.len(), |ui, rows| {
+                                            for row in rows {
+                                                let detail = self.recovery_issues[row].as_str();
+                                                ui.add(egui::Label::new(detail).truncate()).on_hover_text(detail);
+                                            }
+                                        });
+                                });
+                            }
                         });
                     ui.add_space(10.0);
                 }
@@ -1476,7 +1481,7 @@ impl eframe::App for FileRescueApp {
             if close || modal.should_close() {
                 let plan = self.pending_recovery.take();
                 if let (true, Some(plan)) = (proceed, plan) {
-                    self.run_recovery(ctx, plan.planned_bytes(), true, move || Ok(plan));
+                    self.run_recovery(ctx, true, move || Ok(plan));
                 }
             }
         }
@@ -1527,6 +1532,65 @@ fn format_bytes(bytes: u64) -> String {
         format!("{:.1} KB", b / KB)
     } else {
         format!("{bytes} B")
+    }
+}
+
+fn recovery_fraction(progress: &RecoveryProgress) -> f32 {
+    let active = if progress.items_finished < progress.current_index && progress.current_size != 0 {
+        (progress.current_bytes_written as f32 / progress.current_size as f32).min(0.99)
+    } else {
+        0.0
+    };
+    (progress.items_finished as f32 + active) / progress.total_items.max(1) as f32
+}
+
+#[cfg(test)]
+mod worker_tests {
+    use super::*;
+    use filerescue_core::RecoveryOutcome;
+
+    #[test]
+    fn fr007_worker_disconnect_releases_scan_and_recovery_busy_states() {
+        for scanning in [true, false] {
+            let mut app = FileRescueApp::new(Vec::new());
+            let (tx, rx) = mpsc::channel();
+            app.scanning = scanning;
+            app.recovering = !scanning;
+            app.rx = Some(rx);
+            app.poll_worker();
+            assert!(app.rx.is_some(), "an empty connected channel should remain active");
+            drop(tx);
+
+            app.poll_worker();
+            assert!(!app.scanning && !app.recovering);
+            assert!(app.rx.is_none());
+            assert!(matches!(app.status_banner, Some((BannerKind::Error, ref message)) if message.contains("before reporting a result")));
+        }
+    }
+
+    #[test]
+    fn fr007_terminal_result_survives_disconnect_and_lists_each_error() {
+        let mut app = FileRescueApp::new(Vec::new());
+        let (tx, rx) = mpsc::channel();
+        app.recovering = true;
+        app.rx = Some(rx);
+        let outcomes = ["first.bin", "second.bin"].into_iter().enumerate().map(|(index, name)| {
+            RecoveryOutcome {
+                item_id: index as u64,
+                source_path: name.into(),
+                status: RecoveryStatus::Failed { reason: format!("reason {index}") },
+            }
+        }).collect();
+        assert!(tx.send(WorkerEvent::RecoveryFinished(RecoverySummary {
+            outcomes, cancelled: true, ..RecoverySummary::default()
+        })).is_ok());
+        drop(tx);
+
+        app.poll_worker();
+        assert!(!app.recovering && app.rx.is_none());
+        assert!(matches!(app.status_banner, Some((BannerKind::Cancelled, ref message)) if message.starts_with("Recovery cancelled")));
+        assert_eq!(app.recovery_issues.iter().map(String::as_str).collect::<Vec<_>>(),
+            ["Failed · first.bin — reason 0", "Failed · second.bin — reason 1"]);
     }
 }
 

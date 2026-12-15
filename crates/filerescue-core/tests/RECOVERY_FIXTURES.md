@@ -35,7 +35,7 @@ Run these commands in PowerShell at the repository root on the Windows build mac
 cargo test --workspace --locked
 ```
 
-With FR-006 applied, the `ntfs_recovery_tests` suite should report **29 passed, 0 failed, 3 ignored**. The ignored cases are the cancellation regression below and two optional hardware tests.
+With FR-007 applied, the `ntfs_recovery_tests` suite should report **34 passed, 0 failed, 2 ignored**. Both ignored cases are optional Windows hardware checks.
 
 To see the quick-scan counts printed by the baseline test:
 
@@ -45,21 +45,11 @@ cargo test --locked -p filerescue-core --test ntfs_recovery_tests test_ntfs_scan
 
 Expect `0.1.0 quick-scan baseline: 32 records visited, 6 candidates`. This baseline records detection and output correctness on a small image.
 
-### 2. Confirm the known defects reproduce
-
-```powershell
-cargo test --locked -p filerescue-core --test ntfs_recovery_tests pending_ -- --ignored --test-threads=1
-```
-
-With FR-006 applied, this opt-in command is expected to report **one failed test** and exit nonzero. Confirm the failure reaches its expected assertion. A build error or a fixture setup error is a separate problem to resolve before committing.
-
-| Regression | Expected baseline failure | Intended fix |
-| --- | --- | --- |
-| `pending_cancel_during_only_file_stops_before_publish` | A successful first read requests cancellation. Starting the next chunk read triggers the assertion. The publication cancellation check is covered in the normal suite. | FR-007 |
+### 2. Check the recovery regressions
 
 The image replacement, short-mapping, torn-record and collision exhaustion regressions run in the normal suite. The collision exhaustion case creates 10,000 small files. See the FR-002 and FR-004 checks below.
 
-The interrupted-output regression now runs in the normal suite. Replace the remaining ignore marker when the FR-007 fix passes on Windows.
+The interrupted-output and single-file cancellation regressions run in the normal suite. The FR-006 and FR-007 sections below give focused verification commands.
 
 ### 3. Build and smoke-test the executable
 
@@ -74,7 +64,7 @@ Copy-Item -LiteralPath .\target\release\filerescue-ui.exe -Destination .\target\
 Get-FileHash -Algorithm SHA256 -LiteralPath .\target\release\FileRescue.exe
 ```
 
-Launch the copied executable as a standard user and confirm the main window opens. If you have a disposable raw NTFS volume image, load it, scan it, and recover a known file to a separate folder. Compare the recovered data with the known original. Use the synthetic test suite above to reproduce the intentional failures.
+Launch the copied executable as a standard user and confirm the main window opens. If you have a disposable raw NTFS volume image, load it, scan it, and recover a known file to a separate folder. Compare the recovered data with the known original. The automated suite injects source and destination faults into its own fixtures.
 
 A clean Windows x64 VM can verify whether the built executable needs the Visual C++ Redistributable. Keep that packaging check separate from the automated fixture results and record any validation still pending in the roadmap.
 
@@ -224,3 +214,39 @@ Get-ChildItem -Force -LiteralPath (Split-Path -Parent $recovered)
 ```
 
 Expect `True` and only the recovered file in the output folder. Enable the salvage checkbox and repeat with the readable image in a fresh output folder. Expect a complete file with the same hash. The injected source-fault fixture exercises actual partial publication. Record the Windows version, filesystem, commands and observed results in the FR-006 roadmap entry.
+
+## Before committing FR-007
+
+Use Windows x64, stable Rust for MSVC, the Visual Studio C++ build tools, and a local NTFS temp directory reached through ordinary directories. Run in PowerShell from the Git checkout root.
+
+```powershell
+if (Test-Path -LiteralPath .\check-files.bat) { .\check-files.bat }
+git diff --check
+git diff --cached --check
+cargo test --workspace --locked --target-dir target\fr007
+cargo test --locked -p filerescue-core --target-dir target\fr007 fr007_ -- --nocapture
+cargo test --locked -p filerescue-ui --target-dir target\fr007 fr007_ -- --nocapture
+cargo build --locked -p filerescue-ui --target-dir target\fr007
+cargo build --locked -p filerescue-ui --features require-admin --target-dir target\fr007-admin
+```
+
+Expect exit code 0 from each command that runs. The workspace integration suite should pass 34 tests with two hardware tests ignored. The focused core command should pass one unit test and five integration tests. It checks cancellation during a source read and after the first staged chunk, including explicit salvage mode. It also checks scan cancellation during preparation, bitmap setup, an MFT read and path-resolution setup, plus counts after short writes and a failed item followed by a successful commit. The focused desktop command should pass two tests. It checks an empty connected queue, a disconnected worker in each busy state, and a terminal result containing multiple file errors followed by disconnection.
+
+For the desktop smoke test, use a disposable NTFS volume image with a multi-GiB deleted file. Keep the PowerShell window open to inspect the same output folder afterward.
+
+```powershell
+$output = Join-Path $env:TEMP ('fr007-' + (New-Guid).Guid)
+New-Item -ItemType Directory -Path $output
+$output
+.\target\fr007\debug\filerescue-ui.exe
+```
+
+1. Load the image, start a scan, and click **Cancel** while scanning. Check that the app acknowledges cancellation while active, reports **Scan cancelled**, and lets you scan again. A fast job can reach its terminal state before **Cancelling** is painted.
+2. Finish a fresh scan, select only the large file, choose the printed output folder, and clear **Preserve original folder structure**. Start recovery. Check that **Handled** and **Written** advance during streaming while **Committed** stays zero. Click **Cancel Recovery** before publication. Expect **Recovery cancelled**, one cancelled item, zero committed bytes, and enabled controls.
+3. List the folder. Expect no entries. This checks that the cancelled stage and final output are both absent. The focused fixture forces cancellation at a known chunk boundary even on systems that finish the manual transfer too quickly.
+
+```powershell
+Get-ChildItem -Force -LiteralPath $output
+```
+
+Record the Windows version, command results and observed desktop transitions in the FR-007 roadmap entry.
