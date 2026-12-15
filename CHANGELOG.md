@@ -11,9 +11,13 @@ This log records user-facing changes. Planned work lives in the [roadmap](ROADMA
 
 ### Changed
 
+- FR-009 documents the 0.2.0 integrity release gate, with a reproducible desktop fixture, both Windows builds, hardware coverage, and a PR evidence checklist.
+
 - Updated the README to describe current NTFS image support, recovery limitations and planned work.
 
 ### Fixed
+
+- FR-008 reports device TRIM separately from seek penalty, counts allocation evidence across each mapped range, and withholds conflicted or unresolved files. Published files and salvage prefixes report SHA-256 separately from original-content verification.
 
 - FR-007 checks cancellation during recovery and NTFS scan stages. The desktop app counts handled, written and committed bytes separately, shows each file issue, and clears Busy if a worker exits without a result.
 - FR-006 publishes recovered files only after staging, length validation and a flush. The final rename preserves existing items, and the recovery summary distinguishes complete, partial, failed, skipped and cancelled items. An opt-in mode can save a readable prefix as a `.partial` file.

@@ -8,7 +8,8 @@ Use a Windows x64 development machine with stable Rust for the MSVC target and V
 
 ```powershell
 cargo test --workspace --locked
-cargo build --locked -p filerescue-ui --features require-admin
+cargo build --locked -p filerescue-ui
+cargo build --locked -p filerescue-ui --features require-admin --target-dir target\require-admin
 ```
 
 Use ordinary isolated images for repeatable tests. Hardware checks should use disposable sources and a separate recovery destination. For engine changes, report fixture origin, geometry, expected discovery and output, and verification results. A hash of a recovered file alone does not establish that the file matches the original. For UI changes, report Windows version, display scaling and the workflow exercised. Mention validation that remains pending.
@@ -32,4 +33,4 @@ Use [AGENTS.md](AGENTS.md) for the repository maintenance checklist before handi
 
 ## Prepare a release
 
-Confirm the roadmap gate for the proposed version. Review the supported source and stream matrix, and finish the Windows smoke tests for that build. Move the relevant changelog entries under the release version and date. Update the workspace version and lockfile together on a Rust-enabled machine. Tag the validated commit, produce checksums for published assets, and document signing status. This repository's CI runs checks only. Publication remains a maintainer action.
+For the 0.2.0 engine release, run the [combined FR-008 and FR-009 Windows checks](crates/filerescue-core/tests/RECOVERY_FIXTURES.md#before-committing-fr-008-and-fr-009) and retain the command results, hardware matrix, hashes and gaps in the release PR. Confirm the roadmap gate for the proposed version. Review the supported source and stream matrix, and finish the Windows smoke tests for that build. Move the relevant changelog entries under the release version and date. Update the workspace version and lockfile together on a Rust-enabled machine. Tag the validated commit, produce checksums for published assets, and document signing status. This repository's CI runs checks only. Publication remains a maintainer action.

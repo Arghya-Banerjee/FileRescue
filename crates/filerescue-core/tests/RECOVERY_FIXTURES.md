@@ -9,9 +9,9 @@ The baseline is a 512 KiB synthetic NTFS volume image with 512-byte sectors, 4 K
 | MFT ID | Expected result | Data or evidence |
 | --- | --- | --- |
 | 25 | `D:\Photos\Vacation` | Deleted directory. |
-| 26 | `D:\Photos\Vacation\notes.txt` | 37 resident bytes. Expected health is Good. |
-| 27 | `D:\Photos\Vacation\big_photo.bin` | 9,000 bytes. The first 4,096 bytes are at offset 122,880 and the remaining 4,904 are at offset 163,840. Expected health is Good. |
-| 28 | `D:\overwritten.bin` | 1,024 mapped bytes starting at LCN 50. That cluster is marked allocated, so expected health is Overwritten. |
+| 26 | `D:\Photos\Vacation\notes.txt` | 37 resident bytes. Expected allocation label is No conflict. |
+| 27 | `D:\Photos\Vacation\big_photo.bin` | 9,000 bytes. The first 4,096 bytes are at offset 122,880 and the remaining 4,904 are at offset 163,840. Expected allocation label is No conflict. |
+| 28 | `D:\overwritten.bin` | 1,024 mapped bytes starting at LCN 50. That cluster is marked allocated, so expected allocation label is Allocated. |
 | 29 | `D:\$I999ABC.txt` | Synthetic Recycle Bin metadata. The baseline exposes it in results. |
 | 30 | `C:\Users\Example\Documents\secret_plan.txt` | A synthetic `$R` record paired by name with record 29. Contains 11 resident bytes. |
 
@@ -35,7 +35,7 @@ Run these commands in PowerShell at the repository root on the Windows build mac
 cargo test --workspace --locked
 ```
 
-With FR-007 applied, the `ntfs_recovery_tests` suite should report **34 passed, 0 failed, 2 ignored**. Both ignored cases are optional Windows hardware checks.
+With FR-008 and FR-009 applied, the `ntfs_recovery_tests` suite should report **38 passed, 0 failed, 4 ignored**. Three ignored cases are hardware checks and one explicitly generates a desktop fixture.
 
 To see the quick-scan counts printed by the baseline test:
 
@@ -230,7 +230,7 @@ cargo build --locked -p filerescue-ui --target-dir target\fr007
 cargo build --locked -p filerescue-ui --features require-admin --target-dir target\fr007-admin
 ```
 
-Expect exit code 0 from each command that runs. The workspace integration suite should pass 34 tests with two hardware tests ignored. The focused core command should pass one unit test and five integration tests. It checks cancellation during a source read and after the first staged chunk, including explicit salvage mode. It also checks scan cancellation during preparation, bitmap setup, an MFT read and path-resolution setup, plus counts after short writes and a failed item followed by a successful commit. The focused desktop command should pass two tests. It checks an empty connected queue, a disconnected worker in each busy state, and a terminal result containing multiple file errors followed by disconnection.
+Expect exit code 0 from each command that runs. Use the current integration counts in the combined FR-008 and FR-009 checks below. The focused core command should pass one unit test and five integration tests. It checks cancellation during a source read and after the first staged chunk, including explicit salvage mode. It also checks scan cancellation during preparation, bitmap setup, an MFT read and path-resolution setup, plus counts after short writes and a failed item followed by a successful commit. The focused desktop command should pass two tests. It checks an empty connected queue, a disconnected worker in each busy state, and a terminal result containing multiple file errors followed by disconnection.
 
 For the desktop smoke test, use a disposable NTFS volume image with a multi-GiB deleted file. Keep the PowerShell window open to inspect the same output folder afterward.
 
@@ -250,3 +250,80 @@ Get-ChildItem -Force -LiteralPath $output
 ```
 
 Record the Windows version, command results and observed desktop transitions in the FR-007 roadmap entry.
+
+
+## Before committing FR-008 and FR-009
+
+Use Windows x64, PowerShell 7, stable Rust for MSVC, the Visual Studio C++ build tools, and a local NTFS temp directory reached through ordinary directories. Run from the Git checkout root. Carry the Git-ignored transfer checker separately if you need it on the test machine.
+
+```powershell
+if (Test-Path -LiteralPath .\check-files.bat) { .\check-files.bat }
+git diff --check
+git diff --cached --check
+rustc --version --verbose
+cargo test --workspace --locked --target-dir target\fr008-fr009
+cargo test --locked -p filerescue-core --target-dir target\fr008-fr009 fr008_ -- --nocapture
+cargo test --locked -p filerescue-core --target-dir target\fr008-fr009 fr009_ -- --nocapture
+cargo build --locked -p filerescue-ui --target-dir target\fr008-fr009
+cargo build --locked -p filerescue-ui --features require-admin --target-dir target\fr008-fr009-admin
+```
+
+Expect exit code 0 from every command that runs. Run the cached whitespace check again after staging. The workspace integration suite expects 38 passes and four ignored checks. The FR-008 filter expects two unit passes, three integration passes and one ignored hardware check. The FR-009 filter expects one integration pass and one ignored desktop fixture generator.
+
+| Required automated gate | Expected evidence |
+| --- | --- |
+| FR-002 to FR-004 source and stream integrity | Replacement is refused, the pinned image is read after a late path change, and invalid geometry, torn records, malformed maps and unsupported streams produce no complete file. Supported resident, fragmented, sparse and uninitialized content agrees with known bytes. |
+| FR-005 to FR-007 publication and faults | Same-volume protection, reparse barriers, occupied names and late collisions preserve existing items. Read and write faults, disk full, invalid length, cancellation, and abrupt exit produce no unintended final file. Explicit salvage saves only the fully copied prefix and keeps its partial status. |
+| FR-008 and FR-009 evidence and content | Exact counts detect isolated reuse and unknown coverage. Both recovery modes withhold conflicted ranges. A live allocation change blocks export. The corpus verifies original hash match and mismatch as separate results for readable exports, with no source changes, overwrites or extra outputs. |
+
+### Desktop checks with the generated image
+
+```powershell
+$env:FILERESCUE_SMOKE_DIR = Join-Path $env:TEMP ('filerescue-fr008-fr009-' + (New-Guid).Guid)
+cargo test --locked -p filerescue-core --target-dir target\fr008-fr009 --test ntfs_recovery_tests fr009_write_smoke_image -- --ignored --exact --nocapture
+$root = $env:FILERESCUE_SMOKE_DIR
+$source = Join-Path $root 'source.img'
+$output = Join-Path $root 'output'
+$sourceHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $source).Hash
+$source
+$output
+.\target\fr008-fr009\debug\filerescue-ui.exe
+```
+
+As a standard user, load the printed image and scan. Expect six candidates and the source type **Volume image**. Hover over **No conflict** for `big_photo.bin` and expect three free mapped clusters. Hover over **Allocated** for `overwritten.bin` and expect one allocated mapped cluster. Select both files, choose the printed output directory, clear **Preserve original folder structure**, and recover. Expect one exported file, one skipped file and 9,000 committed bytes. Expand **File details** and compare the displayed digest with the fixture’s SHA-256 in the ground-truth table.
+
+```powershell
+(Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $root 'big_photo.bin')).Hash -eq (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $output 'big_photo.bin')).Hash
+$sourceHash -eq (Get-FileHash -Algorithm SHA256 -LiteralPath $source).Hash
+Get-ChildItem -Force -LiteralPath $output | Select-Object Name, Length
+```
+
+Expect `True`, `True`, and only `big_photo.bin` at 9,000 bytes. Repeat with salvage enabled in a fresh empty output directory. Expect the same complete and skipped statuses. Close the app, launch `.\target\fr008-fr009-admin\debug\filerescue-ui.exe` from a standard-user session and confirm that Windows requests elevation before the app opens. Repeat the image scan and export to another empty directory.
+
+### Live compatibility checks for release sign-off
+
+Run the [FR-002 source identity](#before-committing-fr-002), [FR-005 destination](#before-committing-fr-005), [FR-006 publication](#before-committing-fr-006) and [FR-007 cancellation](#before-committing-fr-007) desktop scenarios on the combined build. Use the executables and target directories above. Run the following checks in an elevated PowerShell session for each disposable mounted NTFS test volume. Use a separate physical drive for recovered files.
+
+```powershell
+$env:FILERESCUE_TEST_DRIVE = 'R'
+fsutil fsinfo sectorinfo "${env:FILERESCUE_TEST_DRIVE}:"
+$env:FILERESCUE_TEST_LOGICAL_SECTOR = '512'  # Use '4096' for 4Kn.
+cargo test --locked -p filerescue-core --target-dir target\fr008-fr009 --test ntfs_recovery_tests fr003_live_volume_tail -- --ignored --exact --nocapture
+cargo test --locked -p filerescue-core --target-dir target\fr008-fr009 --test ntfs_recovery_tests fr008_live_storage_and_bitmap -- --ignored --exact --nocapture
+```
+
+Expect one pass per command and full coverage of the eight requested clusters for the live bitmap test. Record 512n, 512e and 4Kn results. Include an HDD, an SSD whose device reports TRIM enabled, and a device or virtual source for which the query returns unknown if available. Record the actual seek and TRIM result for each source. The device descriptor reports device-wide capability. The test does not send discard requests. [Microsoft device TRIM descriptor](https://learn.microsoft.com/windows/win32/api/winioctl/ns-winioctl-device_trim_descriptor) · [Microsoft volume bitmap contract](https://learn.microsoft.com/en-us/windows/win32/api/winioctl/ni-winioctl-fsctl_get_volume_bitmap)
+
+For the Windows-created corpus, record original hashes and filenames before deletion on disposable sources. Compare discovery and verified exports independently for freshly deleted, resident, partially reused and observed zero-filled data. Include images acquired before and after deletion where available. Record the expected content and acquisition time. If a sector geometry, device property or discard result cannot be exercised, record the gap and leave its verification pending.
+
+### Supported streams and evidence to retain
+
+| Stream or source | 0.2.0 scope |
+| --- | --- |
+| Resident and ordinary unnamed nonresident NTFS data | Supported when metadata validates and mapped ranges have sufficient allocation evidence. |
+| Explicit sparse holes and uninitialized tails | Exported as zeros according to validated NTFS metadata. |
+| Missing, unreadable, allocated or unresolved mapped data | Refused or reported as a failure. Opt-in salvage applies to source read failures and preserves only a fully staged prefix. |
+| Encrypted, compressed, offline or reparse-point data, attribute-list assembly and named streams | Unsupported or omitted. Whole-disk partition images and payload-format validators remain outside this gate. |
+| Live volumes and raw volume images | Live bitmap checks observe a changing volume. Image bitmap evidence is bounded to the verified prefix of up to 256 MiB. A free bit or a readable zero range leaves the original content unverified. |
+
+Retain the commit SHA, Windows version, Rust version, command log or CI run link, fixture counts, disk and destination characteristics, source and output hashes, desktop results, and untested combinations in the release PR. Record zero unexpected complete exports and zero unintended source writes or overwrites before closing the gate. A fully read zero-filled file can be exported with a known-original mismatch, which counts as an export and a failed original verification. Keep Windows verification pending in the roadmap until the corresponding checks have run.

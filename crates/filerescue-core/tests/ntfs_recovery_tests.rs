@@ -7,13 +7,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use filerescue_core::{
     is_same_drive, list_drives, recover_items, recover_items_with_mode, scan_ntfs, validate_output_dir,
-    DataSource, DeletedFile, ExtentSource, ImageFileReader, RawReader, RecoveryHealth, RecoveryMode,
+    ClusterAllocation, ContentVerification, DataSource, DeletedFile, ExtentSource, ImageFileReader, RawReader, RecoveryHealth, RecoveryMode,
     RecoveryStatus, RescueError, Result, ScanResult, ScanStage,
     ScanSession, ScanSource, StreamExtent, VolumeReader,
 };
 
 use support::{
-    baseline_image, data_attribute_offset, large_file_image, photo_payload, record_offset,
+    baseline_image, data_attribute_offset, fr008_large_bitmap_image, replace_resident_bitmap, large_file_image, photo_payload, record_offset,
     short_mapping_image, sparse_photo_image, torn_record_image,
     MemoryReader, ScratchDir, CLUSTER_SIZE, LARGE_NAME, LARGE_OFFSET, NOTES, NOTES_ID, NOTES_NAME,
     PHOTO_FIRST_OFFSET, PHOTO_ID, PHOTO_NAME, PHOTO_SECOND_OFFSET, PHOTO_SIZE, RECYCLED_PATH,
@@ -163,7 +163,7 @@ fn test_ntfs_scan_and_selective_recovery() {
     assert_eq!(summary.recovered_files, 2);
     assert_eq!(summary.recovered_dirs, 0);
     assert_eq!(summary.total_bytes_written, (NOTES.len() + PHOTO_SIZE) as u64);
-    assert!(matches!(&summary.outcomes[0].status, RecoveryStatus::Complete { path, bytes }
+    assert!(matches!(&summary.outcomes[0].status, RecoveryStatus::Complete { path, bytes, .. }
         if path.as_path() == Path::new(r"Photos\Vacation\notes.txt") && *bytes == NOTES.len() as u64));
     assert!(summary.failed_items.is_empty());
     assert!(!summary.cancelled);
@@ -558,6 +558,9 @@ fn fr004_zeroes_only_sparse_and_uninitialized_bytes() {
     let scan = scan(&reader);
     let photo = candidate(&scan, PHOTO_ID);
     let DataSource::NonResident(map) = &photo.data else { panic!("missing nonresident map") };
+    assert_eq!(photo.allocation.clusters, ClusterAllocation { free: 2, reused: 0, unknown: 0 });
+    assert_eq!(photo.allocation.sparse_bytes, CLUSTER_SIZE as u64);
+    assert_eq!(photo.allocation.uninitialized_bytes, (PHOTO_SIZE - initialized) as u64);
     assert_eq!(map.allocated_size(), 2 * CLUSTER_SIZE as u64);
     assert_eq!(map.initialized_size(), initialized as u64);
     assert_eq!(map.logical_size(), PHOTO_SIZE as u64);
@@ -896,9 +899,10 @@ fn fr006_salvage_publishes_only_the_readable_prefix() {
         &reader, &[candidate(&result, PHOTO_ID)], scratch.path(), false,
         RecoveryMode::SalvageReadablePrefix, &AtomicBool::new(false), |_| {},
     ).unwrap();
-    let RecoveryStatus::Partial { path, bytes, reason } = &summary.outcomes[0].status else {
+    let RecoveryStatus::Partial { path, bytes, reason, sha256 } = &summary.outcomes[0].status else {
         panic!("expected partial output: {:?}", summary.outcomes);
     };
+    assert_eq!(*sha256, fixture_sha256("bf63d8a95fcc2e64619813aae35fdcbe871fdd9264caa3f365eb3aed0f679129"));
     assert_eq!(path.as_path(), Path::new(".filerescue-partial-large (1).bin.partial"));
     assert_eq!(*bytes, FIRST_CHUNK as u64);
     assert!(reason.contains("Unreadable stream data at byte 1048576"), "{reason}");
@@ -1100,4 +1104,163 @@ fn fr007_scan_stops_after_an_inflight_mft_read_or_before_path_resolution() {
         assert!(result.deleted_items.is_empty(), "{stage:?}");
         assert_eq!(records, if stage == ScanStage::ReadingRecords { 0 } else { 32 });
     }
+}
+
+
+#[test]
+fn fr008_exact_counts_find_an_isolated_reused_cluster() {
+    let image = fr008_large_bitmap_image();
+    let reader = MemoryReader::new(&image);
+    let scan = scan(&reader);
+    let item = candidate(&scan, PHOTO_ID);
+    assert_eq!(item.health, RecoveryHealth::PartiallyOverwritten);
+    assert_eq!(item.allocation.clusters, ClusterAllocation { free: 8195, reused: 1, unknown: 0 });
+}
+
+#[test]
+fn fr008_unknown_and_reused_clusters_are_withheld_in_both_modes() {
+    let mut image = baseline_image();
+    replace_resident_bitmap(&mut image, &[0, 0, 0, 0x40, 0]);
+    let reads = std::sync::atomic::AtomicUsize::new(0);
+    let before_read = |_| { reads.fetch_add(1, Ordering::Relaxed); };
+    let mut reader = MemoryReader::new(&image);
+    reader.before_read = Some(&before_read);
+    let scan = scan(&reader);
+    let conflict = candidate(&scan, PHOTO_ID);
+    let unknown = candidate(&scan, 28);
+    assert_eq!(conflict.allocation.clusters, ClusterAllocation { free: 0, reused: 1, unknown: 2 });
+    assert_eq!(unknown.health, RecoveryHealth::Unknown);
+    assert_eq!(unknown.allocation.clusters.unknown, 1);
+    reads.store(0, Ordering::Relaxed);
+
+    let scratch = ScratchDir::new();
+    let destination = scratch.path().join("withheld");
+    for mode in [RecoveryMode::CompleteOnly, RecoveryMode::SalvageReadablePrefix] {
+        let summary = recover_items_with_mode(
+            &reader, &[conflict, unknown], &destination, false, mode,
+            &AtomicBool::new(false), |_| {},
+        ).unwrap();
+        assert_eq!(summary.bytes_committed, 0);
+        assert!(matches!(&summary.outcomes[0].status, RecoveryStatus::Skipped { reason }
+            if reason.contains("allocated clusters")));
+        assert!(matches!(&summary.outcomes[1].status, RecoveryStatus::Skipped { reason }
+            if reason.contains("did not cover")));
+    }
+    assert_eq!(reads.load(Ordering::Relaxed), 0);
+    assert!(!destination.exists());
+}
+
+#[test]
+fn fr008_rechecks_live_allocation_after_the_scan() {
+    struct LiveBitmap<'a> {
+        reader: MemoryReader<'a>,
+        reused: AtomicBool,
+    }
+
+    impl RawReader for LiveBitmap<'_> {
+        fn sector_size(&self) -> u32 { self.reader.sector_size() }
+        fn total_size(&self) -> Option<u64> { self.reader.total_size() }
+        fn live_volume_device(&self) -> Option<&str> { Some("fr008-fixture-volume") }
+        fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+            self.reader.read_exact_at(offset, buf)
+        }
+
+        fn live_allocation(&self, range: std::ops::Range<u64>, _: &AtomicBool) -> Result<ClusterAllocation> {
+            let reused = u64::from(self.reused.load(Ordering::Relaxed));
+            Ok(ClusterAllocation { free: range.end - range.start - reused, reused, unknown: 0 })
+        }
+    }
+
+    let image = baseline_image();
+    let reader = LiveBitmap { reader: MemoryReader::new(&image), reused: AtomicBool::new(false) };
+    let scan = scan(&reader);
+    let photo = candidate(&scan, PHOTO_ID);
+    assert_eq!(photo.health, RecoveryHealth::Good);
+    let scratch = ScratchDir::new();
+    let output = scratch.path().join("live");
+    let cancel = AtomicBool::new(false);
+    let summary = recover_items(&reader, &[photo], &output, false, &cancel, |_| {
+        reader.reused.store(true, Ordering::Relaxed);
+    }).unwrap();
+    assert!(matches!(&summary.outcomes[0].status, RecoveryStatus::Skipped { reason }
+        if reason.contains("live LCN") && reason.contains("1 allocated")));
+    assert_eq!(summary.bytes_handled, 0);
+    assert!(!output.exists());
+
+    reader.reused.store(false, Ordering::Relaxed);
+    let summary = recover_items(&reader, &[photo], &output, false, &cancel, |_| {}).unwrap();
+    assert_eq!(summary.recovered_files, 1);
+    assert_eq!(fs::read(output.join(PHOTO_NAME)).unwrap(), photo_payload());
+}
+
+fn fixture_sha256(hex: &str) -> [u8; 32] {
+    assert_eq!(hex.len(), 64);
+    std::array::from_fn(|index| u8::from_str_radix(&hex[index * 2..index * 2 + 2], 16).unwrap())
+}
+
+#[test]
+fn fr009_reports_original_hash_results_and_preserves_source_and_existing_output() {
+    let original = fixture_sha256("4b81efbd205e7fb4e42bc0d72d9d7413642298735289d35a74c1755883bcc45c");
+    let zeros = fixture_sha256("1631d7a5072e5527ca677bb4035bb86ab97976a30514b268e9b0bd91ac7100ee");
+    let cancel = AtomicBool::new(false);
+    for zeroed in [false, true] {
+        let mut image = baseline_image();
+        if zeroed {
+            image[PHOTO_FIRST_OFFSET..PHOTO_FIRST_OFFSET + CLUSTER_SIZE].fill(0);
+            image[PHOTO_SECOND_OFFSET..PHOTO_SECOND_OFFSET + PHOTO_SIZE - CLUSTER_SIZE].fill(0);
+        }
+
+        let scratch = ScratchDir::new();
+        let image_path = scratch.path().join("source.img");
+        fs::write(&image_path, &image).unwrap();
+        let output = scratch.path().join("output");
+        fs::create_dir(&output).unwrap();
+        fs::write(output.join(PHOTO_NAME), b"existing").unwrap();
+        let session = ScanSession::scan(ScanSource::Image(image_path.clone()), &cancel, |_| {}).unwrap();
+        let selected = HashSet::from([PHOTO_ID as u64, 28]);
+        let summary = session.recover(&selected, &output, false, &cancel, |_| {}).unwrap();
+        assert_eq!(summary.recovered_files, 1);
+        assert_eq!(summary.bytes_committed, PHOTO_SIZE as u64);
+
+        let photo = &summary.outcomes.iter().find(|outcome| outcome.item_id == PHOTO_ID as u64).unwrap().status;
+        let RecoveryStatus::Complete { path, sha256: Some(digest), .. } = photo else {
+            panic!("readable export should complete with a digest");
+        };
+        assert_eq!(*digest, if zeroed { zeros } else { original });
+        let expected = if zeroed { ContentVerification::Mismatch } else { ContentVerification::Match };
+        assert_eq!(photo.verify_original_sha256(&original), expected);
+        assert_eq!(fs::read(output.join(path)).unwrap(), if zeroed { vec![0; PHOTO_SIZE] } else { photo_payload() });
+
+        let conflict = &summary.outcomes.iter().find(|outcome| outcome.item_id == 28).unwrap().status;
+        assert!(matches!(conflict, RecoveryStatus::Skipped { .. }));
+        assert_eq!(conflict.verify_original_sha256(&original), ContentVerification::Unavailable);
+        assert_eq!(fs::read(output.join(PHOTO_NAME)).unwrap(), b"existing");
+        assert_eq!(fs::read_dir(&output).unwrap().count(), 2);
+        assert_eq!(fs::read(&image_path).unwrap(), image);
+    }
+}
+
+#[test]
+#[ignore = "requires Administrator and a disposable mounted NTFS volume"]
+fn fr008_live_storage_and_bitmap() {
+    let drive = std::env::var("FILERESCUE_TEST_DRIVE").expect("set FILERESCUE_TEST_DRIVE");
+    assert!(drive.len() == 1 && drive.as_bytes()[0].is_ascii_alphabetic());
+    let reader = VolumeReader::open(drive.chars().next().unwrap().to_ascii_uppercase()).unwrap();
+    let storage = reader.storage_capabilities();
+    let allocation = reader.live_allocation(0..8, &AtomicBool::new(false)).unwrap();
+    assert_eq!(allocation.unknown, 0);
+    assert_eq!(allocation.free + allocation.reused, 8);
+    println!("Volume {drive}: {} · {} · {allocation:?}", storage.trim_label(), storage.seek_label());
+}
+
+#[test]
+#[ignore = "explicitly creates a disposable desktop smoke fixture"]
+fn fr009_write_smoke_image() {
+    let root = std::env::var_os("FILERESCUE_SMOKE_DIR").expect("set FILERESCUE_SMOKE_DIR");
+    let root = Path::new(&root);
+    fs::create_dir(root).expect("use a fresh fixture directory");
+    fs::write(root.join("source.img"), baseline_image()).unwrap();
+    fs::write(root.join(PHOTO_NAME), photo_payload()).unwrap();
+    fs::create_dir(root.join("output")).unwrap();
+    println!("Fixture directory: {}", root.display());
 }

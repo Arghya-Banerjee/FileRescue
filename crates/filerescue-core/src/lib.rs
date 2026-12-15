@@ -9,14 +9,14 @@ pub mod ntfs;
 pub mod recovery;
 mod session;
 
-pub use io::{list_drives, DriveInfo, DriveKind, ImageFileReader, RawReader, VolumeReader};
+pub use io::{list_drives, DriveInfo, DriveKind, ImageFileReader, RawReader, StorageCapabilities, VolumeReader};
 pub use ntfs::{
     scan_ntfs, DataRun, DataSource, ExtentSource, NtfsBootSector, ScanProgress, ScanResult, ScanStage,
     StreamExtent, StreamMap,
 };
 pub use recovery::{
     is_same_drive, recover_items, recover_items_with_mode, validate_output_dir, RecoveryMode,
-    RecoveryOutcome, RecoveryProgress, RecoveryStatus, RecoverySummary,
+    ContentVerification, RecoveryOutcome, RecoveryProgress, RecoveryStatus, RecoverySummary,
 };
 pub use session::{ScanSession, ScanSource, SessionRecoveryPlan};
 
@@ -55,6 +55,9 @@ pub enum RescueError {
     #[error("Unsupported recovery source: {0}")]
     UnsupportedStream(&'static str),
 
+    #[error("Recovery withheld because {0}.")]
+    AllocationBlocked(String),
+
     #[error("Access denied. Please run FileRescue as Administrator.")]
     AccessDenied,
 
@@ -77,25 +80,51 @@ pub(crate) fn check_cancel(cancel: &AtomicBool) -> Result<()> {
     Ok(())
 }
 
-/// Estimated recoverability of a deleted file based on cluster allocation checks.
+/// Observed allocation of the physical clusters covering initialized stream bytes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ClusterAllocation {
+    pub free: u64,
+    /// Currently allocated, a conflict for a deleted stream.
+    pub reused: u64,
+    pub unknown: u64,
+}
+
+/// Exact allocation counts for a physically mapped NTFS extent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MappedAllocation {
+    pub logical: std::ops::Range<u64>,
+    pub clusters: ClusterAllocation,
+}
+
+/// Scan evidence. Declared zero ranges and missing bytes use logical byte counts.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AllocationEvidence {
+    pub clusters: ClusterAllocation,
+    pub mapped_ranges: Vec<MappedAllocation>,
+    pub sparse_bytes: u64,
+    pub uninitialized_bytes: u64,
+    pub missing_bytes: u64,
+}
+
+/// Summary of the scan’s stream and cluster allocation evidence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecoveryHealth {
-    /// All clusters are currently unallocated and likely intact.
+    /// All mapped clusters were observed free, or the stream has no mapped clusters.
     Good,
-    /// Some clusters have been reused by other files.
+    /// Some mapped clusters were observed allocated.
     PartiallyOverwritten,
-    /// All clusters appear to be reused.
+    /// All mapped clusters were observed allocated.
     Overwritten,
-    /// Recoverability could not be determined.
+    /// Stream or allocation evidence is incomplete.
     Unknown,
 }
 
 impl RecoveryHealth {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Good => "Good",
-            Self::PartiallyOverwritten => "Partial",
-            Self::Overwritten => "Overwritten",
+            Self::Good => "No conflict",
+            Self::PartiallyOverwritten => "Conflict",
+            Self::Overwritten => "Allocated",
             Self::Unknown => "Unknown",
         }
     }
@@ -112,6 +141,7 @@ pub struct DeletedFile {
     pub parent_id: u64,
     pub modified_filetime: Option<u64>,
     pub health: RecoveryHealth,
+    pub allocation: AllocationEvidence,
     pub cluster_size: u32,
     pub data: DataSource,
 }

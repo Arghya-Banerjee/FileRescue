@@ -168,6 +168,32 @@ pub fn torn_record_image() -> Vec<u8> {
     image
 }
 
+pub fn replace_resident_bitmap(image: &mut [u8], bitmap: &[u8]) {
+    put_record(image, 6, make_record(true, false, 5, "$Bitmap", Some(bitmap), None));
+}
+
+/// The historic sampling step for this span was two clusters.
+pub fn fr008_large_bitmap_image() -> Vec<u8> {
+    const FIRST: usize = 64;
+    const MAPPED: usize = 8196;
+    const BITMAP_LCN: usize = 20;
+    let mut image = baseline_image();
+    image.resize((FIRST + MAPPED) * CLUSTER_SIZE, 0);
+    let sectors = (image.len() / SECTOR_SIZE) as u64;
+    image[40..48].copy_from_slice(&sectors.to_le_bytes());
+
+    let bitmap_bytes = (FIRST + MAPPED).div_ceil(8);
+    put_record(&mut image, 6, make_record(
+        true, false, 5, "$Bitmap", None, Some((&[(BITMAP_LCN, 1)], bitmap_bytes)),
+    ));
+    let reused = FIRST + 1;
+    image[BITMAP_LCN * CLUSTER_SIZE + reused / 8] = 1 << (reused % 8);
+    put_record(&mut image, PHOTO_ID, make_record(
+        false, false, 25, PHOTO_NAME, None, Some((&[(FIRST, MAPPED)], MAPPED * CLUSTER_SIZE)),
+    ));
+    image
+}
+
 pub fn large_file_image() -> Vec<u8> {
     let clusters = LARGE_SIZE / CLUSTER_SIZE;
     let mut image = build_image(LARGE_LCN + clusters + 1);

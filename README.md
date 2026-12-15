@@ -19,14 +19,14 @@ Find deleted files, inspect the clues NTFS still holds, and recover the items yo
 ---
 
 > [!IMPORTANT]
-> **FileRescue 0.1.0 is an early preview.** The app estimates recoverability from NTFS allocation data. A completed file can still contain corrupt or overwritten source data. Save to a separate physical drive and verify the recovered files. [Known recovery issues](AUDIT.md#release-blocking-findings)
+> **FileRescue is an early preview.** Saving a complete export confirms that the expected logical bytes were obtained and published under the recovery policy. Original content remains unverified until you compare it against independent evidence. Save to a separate physical drive and verify the recovered files. [Known recovery issues](AUDIT.md#release-blocking-findings)
 
 <a name="overview"></a>
 
 ## Find the file you need
 
 - **Scan a drive or an image.** FileRescue reads the NTFS Master File Table in the background and reconstructs filenames and folder paths where the records survive.
-- **Browse the results.** Search by name or path, filter by file type or estimated health, and browse in System, Dark, or Light mode.
+- **Browse the results.** Search by name or path, filter by file type or allocation evidence, and browse in System, Dark, or Light mode.
 - **Choose what to recover.** Select individual files or a folder and its discovered descendants. Keep the reconstructed folder structure if it helps you find the results later.
 
 ## Recover a file
@@ -36,9 +36,9 @@ Find deleted files, inspect the clues NTFS still holds, and recover the items yo
 3. **Choose a destination.** Select a folder on a different physical drive. Click **Recover Selected**, then verify the outputs before relying on them.
 
 > [!NOTE]
-> **Recovering from an SSD?** A deleted filename or path can survive after TRIM has made the original data unavailable. A **Good** label reflects the allocation check. Use the original file or a known checksum to verify an export when you have one. [Microsoft guidance on NTFS delete notifications](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/fsutil-behavior)
+> **Recovering from an SSD?** A deleted filename or path can survive after TRIM has made the original data unavailable. The drive view reports the device’s TRIM setting and seek penalty separately. A free cluster can contain original data, zeros or unrelated bytes. Use the original file or a known checksum to verify an export. [Microsoft guidance on NTFS delete notifications](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/fsutil-behavior)
 
-Recovery uses the same open source as the scan. If an image is replaced at its original path or a drive letter is reassigned, restore the scanned source or scan again. A live volume can still change between scanning and recovery.
+Recovery uses the same open source as the scan. If an image is replaced at its original path or a drive letter is reassigned, restore the scanned source or scan again. Before copying a live file, FileRescue queries its mapped clusters again. The scan, refresh and reads can observe different states on a mounted volume.
 
 For live recovery, FileRescue checks the actual output volume and asks for approval when it matches the scanned volume. The approval applies to the reviewed destination and checked items. Another partition of the same physical drive can still be risky. An offline image can be recovered to its host volume.
 
@@ -52,7 +52,7 @@ FileRescue checks NTFS geometry against the source before scanning. A volume ima
 
 Use **Cancel** during scanning or **Cancel Recovery** during export. FileRescue shows **Cancelling** while the current I/O operation settles. A cancelled scan can show entries whose paths and allocation checks were already resolved. Cancelling recovery discards the active staged file and keeps files already published.
 
-Recovery progress shows bytes **handled** in fully read or synthesized chunks, **written** to staging files, and **committed** under complete or explicit partial names. Written bytes can include a stage that is later discarded. The item count advances when an item finishes, fails or is skipped. Expand **File details** in the result banner to see failed, skipped and partial output details.
+Recovery progress shows bytes **handled** in fully read or synthesized chunks, **written** to staging files, and **committed** under complete or explicit partial names. Written bytes can include a stage that is later discarded. The item count advances when an item finishes, fails or is skipped. Expand **File details** to see failures, skips and the SHA-256 of each published file or partial prefix. To compare with a known original, run `Get-FileHash -Algorithm SHA256 -LiteralPath <path>` on both files. A matching digest verifies the bytes, and a mismatch identifies different content.
 
 The scanner skips torn NTFS records and records with invalid attributes. Recovery refuses files with missing initialized bytes. Declared sparse and uninitialized ranges recover as zeros. Compressed and encrypted streams, reparse points, offline files, and files requiring attribute-list assembly are unsupported. Recovery exports the ordinary unnamed stream when present. Alternate streams are omitted.
 
@@ -66,9 +66,11 @@ The scanner skips torn NTFS records and records with invalid attributes. Recover
 | **Planned** | Whole-disk GPT and MBR images, deeper metadata search, and file carving. FAT32 is a future candidate. [Implementation roadmap](ROADMAP.md) |
 
 <details>
-<summary>How the health labels and destination warning work</summary>
+<summary>How allocation evidence works</summary>
 
-**Good**, **Partial**, **Overwritten**, and **Unknown** summarize the scanner's estimate from available cluster allocation data. The preview's storage warning uses a seek-penalty probe. For its limits and planned improvements, see the [audit](AUDIT.md#ntfs-parser-and-detection) and [engine roadmap](ROADMAP.md#functional-release-a--020--trustworthy-recovery).
+Hover over **Allocation** for mapped cluster counts and the sizes of declared sparse, uninitialized and missing ranges. **No conflict** includes streams without physical data and streams whose mapped clusters were observed free. **Conflict** and **Allocated** identify allocation reuse evidence. **Unknown** marks incomplete evidence or unsupported data.
+
+Both recovery modes withhold files with an observed allocation conflict or unresolved mapped-cluster evidence. On a live volume the fresh query can resolve unknown scan coverage. The image bitmap reader retains up to 256 MiB of verified bitmap data. The app reports device capability and allocation observation times separately. A raw image carries no live TRIM or seek-penalty measurement. FileRescue checks NTFS metadata structure during scanning. Payload-format checks and known-original hash comparison are separate from export.
 
 </details>
 
