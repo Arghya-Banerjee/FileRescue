@@ -1,7 +1,5 @@
 <div align="center">
 
-# FileRescue
-
 ![FileRescue project banner](public/Github_Banner.png)
 
 **Free, open-source NTFS file recovery for Windows.**
