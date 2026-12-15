@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::File;
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -13,15 +13,24 @@ use crate::destination::{
 };
 use crate::io::{volume_device, volume_guid, RawReader};
 use crate::ntfs::DataSource;
-use crate::{DeletedFile, RescueError, Result};
+use crate::{check_cancel, DeletedFile, RescueError, Result};
 
-/// Progress update emitted during recovery.
-#[derive(Debug, Clone)]
+/// Cumulative progress emitted at item boundaries and after successful staged chunks.
+#[derive(Debug, Clone, Default)]
 pub struct RecoveryProgress {
     pub current_index: usize,
     pub total_items: usize,
     pub current_name: String,
+    /// Items that reached a complete, partial, failed or skipped result.
+    pub items_finished: usize,
+    pub current_size: u64,
+    pub current_bytes_written: u64,
+    /// Logical bytes in fully obtained chunks, including declared zero ranges.
+    pub bytes_handled: u64,
+    /// Bytes accepted by staging writes, including stages later discarded.
     pub bytes_written: u64,
+    /// Bytes published under complete or explicit partial names.
+    pub bytes_committed: u64,
 }
 
 /// Summary returned after a recovery batch finishes.
@@ -35,6 +44,9 @@ pub struct RecoverySummary {
     pub renamed_items: Vec<(String, PathBuf)>,
     /// Bytes published as complete files.
     pub total_bytes_written: u64,
+    pub bytes_handled: u64,
+    pub bytes_written: u64,
+    pub bytes_committed: u64,
     pub cancelled: bool,
     /// One result per planned item, in plan order.
     pub outcomes: Vec<RecoveryOutcome>,
@@ -208,19 +220,19 @@ impl OutputPlan {
 
         let mut summary = RecoverySummary::default();
         let mut opened = HashMap::new();
-        let total_items = self.entries.len();
+        let mut progress = RecoveryProgress { total_items: self.entries.len(), ..RecoveryProgress::default() };
         for (index, entry) in self.entries.into_iter().enumerate() {
             let item = item_at(entry.index);
-            if !cancel.load(Ordering::Relaxed) {
-                on_progress(RecoveryProgress {
-                    current_index: index + 1,
-                    total_items,
-                    current_name: item.name.clone(),
-                    bytes_written: summary.total_bytes_written,
-                });
+            let started = !summary.cancelled && check_cancel(cancel).is_ok();
+            if started {
+                progress.current_index = index + 1;
+                progress.current_name.clone_from(&item.name);
+                progress.current_size = if item.is_dir { 0 } else { item.data.logical_size() };
+                progress.current_bytes_written = 0;
+                on_progress(progress.clone());
             }
 
-            let status = if summary.cancelled || cancel.load(Ordering::Relaxed) {
+            let status = if !started || check_cancel(cancel).is_err() {
                 RecoveryStatus::Cancelled
             } else {
                 if entry.output.is_ok() && self.destination.existing_root().is_none() {
@@ -237,7 +249,7 @@ impl OutputPlan {
                         Output::File { complete, partial } => {
                             let parent = ensure_parent(root, &self.dirs, &mut opened, complete.parent)?;
                             let status = stage_and_publish(parent, &self.dirs, &complete, partial.as_ref(), cancel,
-                                |out| write_recovered_file(reader, item, out))?;
+                                |out| write_recovered_file(reader, item, out, cancel, &mut progress, &mut on_progress))?;
                             if let RecoveryStatus::Complete { bytes, .. } = &status {
                                 summary.recovered_files += 1;
                                 summary.total_bytes_written += *bytes;
@@ -252,6 +264,7 @@ impl OutputPlan {
                 });
                 match result {
                     Ok(status) => status,
+                    Err(RescueError::Cancelled) => RecoveryStatus::Cancelled,
                     Err(error @ RescueError::UnsupportedStream(_)) => RecoveryStatus::Skipped {
                         reason: error.to_string(),
                     },
@@ -259,6 +272,9 @@ impl OutputPlan {
                 }
             };
             match &status {
+                RecoveryStatus::Complete { bytes, .. } | RecoveryStatus::Partial { bytes, .. } => {
+                    progress.bytes_committed += *bytes;
+                }
                 RecoveryStatus::Failed { reason } | RecoveryStatus::Skipped { reason } => {
                     summary.failed_items.push((item.path.clone(), reason.clone()));
                 }
@@ -266,7 +282,16 @@ impl OutputPlan {
                 _ => {}
             }
             summary.outcomes.push(RecoveryOutcome { item_id: item.id, source_path: item.path.clone(), status });
+            if started {
+                if !summary.cancelled {
+                    progress.items_finished += 1;
+                }
+                on_progress(progress.clone());
+            }
         }
+        summary.bytes_handled = progress.bytes_handled;
+        summary.bytes_written = progress.bytes_written;
+        summary.bytes_committed = progress.bytes_committed;
         Ok(summary)
     }
 }
@@ -439,6 +464,7 @@ fn stage_and_publish(
     cancel: &AtomicBool,
     write: impl FnOnce(&mut File) -> Result<Transfer>,
 ) -> Result<RecoveryStatus> {
+    check_cancel(cancel)?;
     let mut staging = StagedFile::create(parent)?;
     let transfer = write(&mut staging.file);
     if cancel.load(Ordering::Relaxed) {
@@ -451,10 +477,11 @@ fn stage_and_publish(
             _ => return Err(error),
         },
     };
-    staging.finalize(bytes)?;
+    let finalization = staging.finalize(bytes);
     if cancel.load(Ordering::Relaxed) {
         return Ok(RecoveryStatus::Cancelled);
     }
+    finalization?;
     staging.publish(OsStr::new(&name.name)).map_err(|error| {
         RescueError::InvalidDestination(format!("Cannot publish planned output {:?}: {error}", name.name))
     })?;
@@ -465,11 +492,19 @@ fn stage_and_publish(
     })
 }
 
-fn write_recovered_file(reader: &dyn RawReader, item: &DeletedFile, out: &mut impl Write) -> Result<Transfer> {
+fn write_recovered_file(
+    reader: &dyn RawReader,
+    item: &DeletedFile,
+    out: &mut impl Write,
+    cancel: &AtomicBool,
+    progress: &mut RecoveryProgress,
+    on_progress: &mut impl FnMut(RecoveryProgress),
+) -> Result<Transfer> {
     match &item.data {
         DataSource::Empty => Ok(Transfer::Complete(0)),
         DataSource::Resident(bytes) => {
-            out.write_all(bytes)?;
+            write_chunk(out, bytes, cancel, progress)?;
+            on_progress(progress.clone());
             Ok(Transfer::Complete(bytes.len() as u64))
         }
         DataSource::NonResident(map) => {
@@ -478,17 +513,44 @@ fn write_recovered_file(reader: &dyn RawReader, item: &DeletedFile, out: &mut im
             let mut offset = 0;
             let size = map.logical_size();
             while offset < size {
+                check_cancel(cancel)?;
                 let to_read = (size - offset).min(CHUNK_SIZE as u64) as usize;
-                if let Err(error) = map.read_exact_at(reader, offset, &mut buf[..to_read]) {
-                    return Ok(Transfer::SourceError { bytes: offset, error });
+                match map.read_exact_at_cancellable(reader, offset, &mut buf[..to_read], cancel) {
+                    Ok(()) => {}
+                    Err(RescueError::Cancelled) => return Err(RescueError::Cancelled),
+                    Err(error) => return Ok(Transfer::SourceError { bytes: offset, error }),
                 }
-                out.write_all(&buf[..to_read])?;
+                write_chunk(out, &buf[..to_read], cancel, progress)?;
                 offset += to_read as u64;
+                on_progress(progress.clone());
             }
             Ok(Transfer::Complete(size))
         }
         DataSource::Unsupported { reason, .. } => Err(RescueError::UnsupportedStream(*reason)),
     }
+}
+
+fn write_chunk(
+    out: &mut impl Write,
+    mut bytes: &[u8],
+    cancel: &AtomicBool,
+    progress: &mut RecoveryProgress,
+) -> Result<()> {
+    progress.bytes_handled += bytes.len() as u64;
+    while !bytes.is_empty() {
+        check_cancel(cancel)?;
+        match out.write(bytes) {
+            Ok(0) => return Err(io::Error::new(io::ErrorKind::WriteZero, "Staging write made no progress").into()),
+            Ok(written) => {
+                progress.bytes_written += written as u64;
+                progress.current_bytes_written += written as u64;
+                bytes = &bytes[written..];
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
 }
 
 fn output_components(item: &DeletedFile, preserve: bool) -> Vec<String> {
@@ -567,8 +629,34 @@ fn truncate_utf16(value: &str, limit: usize) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn fr007_short_write_before_disk_full_counts_only_accepted_bytes() {
+        struct DiskFullAfterPrefix(bool);
+
+        impl Write for DiskFullAfterPrefix {
+            fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+                if std::mem::replace(&mut self.0, true) {
+                    return Err(io::Error::from_raw_os_error(112));
+                }
+                Ok(3)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut progress = RecoveryProgress::default();
+        let error = write_chunk(&mut DiskFullAfterPrefix(false), b"abcdef", &AtomicBool::new(false), &mut progress)
+            .unwrap_err();
+        assert!(matches!(error, RescueError::Io(error) if error.raw_os_error() == Some(112)));
+        assert_eq!(progress.bytes_handled, 6);
+        assert_eq!(progress.bytes_written, 3);
+        assert_eq!(progress.current_bytes_written, 3);
+        assert_eq!(progress.bytes_committed, 0);
+    }
 
     #[test]
     fn fr006_disk_full_and_invalid_length_never_publish() {

@@ -5,7 +5,7 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::io::{read_source, valid_sector_size, RawReader};
-use crate::{DeletedFile, RecoveryHealth, RescueError, Result};
+use crate::{check_cancel, DeletedFile, RecoveryHealth, RescueError, Result};
 
 const ATTR_STANDARD_INFO: u32 = 0x10;
 const ATTR_ATTRIBUTE_LIST: u32 = 0x20;
@@ -170,6 +170,18 @@ impl StreamMap {
     }
 
     pub(crate) fn read_exact_at(&self, reader: &dyn RawReader, offset: u64, out: &mut [u8]) -> Result<()> {
+        self.read_range(reader, offset, out, None)
+    }
+
+    pub(crate) fn read_exact_at_cancellable(
+        &self, reader: &dyn RawReader, offset: u64, out: &mut [u8], cancel: &AtomicBool,
+    ) -> Result<()> {
+        self.read_range(reader, offset, out, Some(cancel))
+    }
+
+    fn read_range(
+        &self, reader: &dyn RawReader, offset: u64, out: &mut [u8], cancel: Option<&AtomicBool>,
+    ) -> Result<()> {
         if out.is_empty() {
             return Ok(());
         }
@@ -185,6 +197,9 @@ impl StreamMap {
         let first = self.extents.partition_point(|extent| extent.logical.end <= offset);
         let mut cursor = offset;
         for extent in &self.extents[first..] {
+            if let Some(cancel) = cancel {
+                check_cancel(cancel)?;
+            }
             let next = extent.logical.end.min(end);
             let chunk = &mut out[(cursor - offset) as usize..(next - offset) as usize];
             match extent.source {
@@ -294,9 +309,18 @@ impl NtfsBootSector {
 /// Progress update emitted during an NTFS scan.
 #[derive(Debug, Clone)]
 pub struct ScanProgress {
+    pub stage: ScanStage,
     pub records_scanned: u64,
     pub total_records: u64,
     pub deleted_found: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScanStage {
+    Preparing,
+    ReadingBitmap,
+    ReadingRecords,
+    ResolvingPaths,
 }
 
 /// Result of scanning an NTFS volume.
@@ -331,8 +355,14 @@ pub fn scan_ntfs<F>(
 where
     F: FnMut(ScanProgress),
 {
+    on_progress(ScanProgress {
+        stage: ScanStage::Preparing, records_scanned: 0, total_records: 0, deleted_found: 0,
+    });
+    check_cancel(cancel)?;
     let mut boot_buf = [0u8; 512];
-    read_source(reader, 0, &mut boot_buf)?;
+    let result = read_source(reader, 0, &mut boot_buf);
+    check_cancel(cancel)?;
+    result?;
     let boot = NtfsBootSector::parse(&boot_buf)?;
     let volume_bytes = boot.total_sectors * u64::from(boot.bytes_per_sector);
     if reader
@@ -352,7 +382,10 @@ where
     let cluster_bytes = u64::from(boot.cluster_size);
     let mft_start_offset = boot.mft_lcn * cluster_bytes;
     let mut mft0_buf = vec![0u8; boot.mft_record_size as usize];
-    read_source(reader, mft_start_offset, &mut mft0_buf)?;
+    check_cancel(cancel)?;
+    let result = read_source(reader, mft_start_offset, &mut mft0_buf);
+    check_cancel(cancel)?;
+    result?;
     let mft0 = parse_mft_record(&mut mft0_buf, &boot)?
         .ok_or_else(|| invalid("Invalid $MFT record 0"))?;
     if !mft0.in_use || mft0.is_dir || mft0.is_extension {
@@ -379,10 +412,18 @@ where
 
     // The allocation bitmap is optional. Record 6 must fit inside the MFT stream.
     let bitmap = if total_records > 6 {
-        load_bitmap(reader, &boot, &mft_map).unwrap_or_default()
+        on_progress(ScanProgress {
+            stage: ScanStage::ReadingBitmap, records_scanned: 0, total_records, deleted_found: 0,
+        });
+        match load_bitmap(reader, &boot, &mft_map, cancel) {
+            Ok(bitmap) => bitmap,
+            Err(RescueError::Cancelled) => return Err(RescueError::Cancelled),
+            Err(_) => Vec::new(),
+        }
     } else {
         Vec::new()
     };
+    check_cancel(cancel)?;
 
     // Map of MFT record ID -> (name, parent_id) for all directories (active & deleted)
     // so we can reconstruct full folder paths.
@@ -399,26 +440,32 @@ where
 
     let mut record_id: u64 = 0;
     let mut mft_byte_offset: u64 = 0;
-    let mut cancelled = false;
     let mut rejected_records = 0;
     let mut first_rejection = None;
 
-    while mft_byte_offset < mft_total_bytes {
-        if cancel.load(Ordering::Relaxed) {
-            cancelled = true;
-            break;
-        }
-
+    on_progress(ScanProgress {
+        stage: ScanStage::ReadingRecords, records_scanned: 0, total_records, deleted_found: 0,
+    });
+    while mft_byte_offset < mft_total_bytes && check_cancel(cancel).is_ok() {
         let remaining_records = (mft_total_bytes - mft_byte_offset) / record_bytes;
         let records_in_batch = remaining_records.min(batch_records as u64) as usize;
 
-        mft_map.read_exact_at(
+        match mft_map.read_exact_at_cancellable(
             reader,
             mft_byte_offset,
             &mut batch_buf[..records_in_batch * rec_size],
-        )?;
+            cancel,
+        ) {
+            Ok(()) => {}
+            Err(RescueError::Cancelled) => break,
+            Err(_) if check_cancel(cancel).is_err() => break,
+            Err(error) => return Err(error),
+        }
 
         for i in 0..records_in_batch {
+            if check_cancel(cancel).is_err() {
+                break;
+            }
             let start = i * rec_size;
             let rec_slice = &mut batch_buf[start..start + rec_size];
             match parse_mft_record(rec_slice, &boot) {
@@ -457,14 +504,26 @@ where
         mft_byte_offset += (records_in_batch * rec_size) as u64;
 
         on_progress(ScanProgress {
+            stage: ScanStage::ReadingRecords,
             records_scanned: record_id,
             total_records,
             deleted_found: raw_deleted.len(),
         });
     }
 
-    let mut deleted_items = Vec::with_capacity(raw_deleted.len());
+    if check_cancel(cancel).is_ok() {
+        on_progress(ScanProgress {
+            stage: ScanStage::ResolvingPaths,
+            records_scanned: record_id,
+            total_records,
+            deleted_found: raw_deleted.len(),
+        });
+    }
+    let mut deleted_items = Vec::new();
     for (id, rec) in raw_deleted {
+        if check_cancel(cancel).is_err() {
+            break;
+        }
         let mut name = match rec.name {
             Some(n) if !n.is_empty() => n,
             _ => continue,
@@ -487,7 +546,10 @@ where
         }
 
         let size_bytes = rec.data.logical_size();
-        let health = assess_health(&rec.data, boot.cluster_size, &bitmap);
+        let health = assess_health(&rec.data, boot.cluster_size, &bitmap, cancel);
+        if check_cancel(cancel).is_err() {
+            break;
+        }
 
         deleted_items.push(DeletedFile {
             id,
@@ -508,7 +570,7 @@ where
         deleted_items,
         rejected_records,
         first_rejection,
-        cancelled,
+        cancelled: cancel.load(Ordering::Relaxed),
     })
 }
 
@@ -547,10 +609,13 @@ fn build_full_path(
     format!("{trimmed_root}\\{}", parts.join("\\"))
 }
 
-fn load_bitmap(reader: &dyn RawReader, boot: &NtfsBootSector, mft: &StreamMap) -> Result<Vec<u8>> {
+fn load_bitmap(
+    reader: &dyn RawReader, boot: &NtfsBootSector, mft: &StreamMap, cancel: &AtomicBool,
+) -> Result<Vec<u8>> {
     let rec_size = boot.mft_record_size as usize;
     let mut rec6 = vec![0u8; rec_size];
-    mft.read_exact_at(reader, 6 * rec_size as u64, &mut rec6)?;
+    mft.read_exact_at_cancellable(reader, 6 * rec_size as u64, &mut rec6, cancel)?;
+    check_cancel(cancel)?;
     let parsed = parse_mft_record(&mut rec6, boot)?
         .ok_or_else(|| invalid("Invalid $Bitmap record"))?;
     if !parsed.in_use || parsed.is_dir || parsed.is_extension {
@@ -563,15 +628,22 @@ fn load_bitmap(reader: &dyn RawReader, boot: &NtfsBootSector, mft: &StreamMap) -
             map.validate_metadata()?;
             let volume_clusters = boot.total_sectors / u64::from(boot.sectors_per_cluster);
             let max_bytes = map.logical_size().min(volume_clusters.div_ceil(8)).min(256 * 1024 * 1024);
-            let mut buf = vec![0u8; max_bytes as usize];
-            map.read_exact_at(reader, 0, &mut buf)?;
+            const BITMAP_CHUNK_BYTES: usize = 1024 * 1024;
+            let mut buf = Vec::with_capacity(max_bytes as usize);
+            while buf.len() < max_bytes as usize {
+                check_cancel(cancel)?;
+                let start = buf.len();
+                buf.resize((start + BITMAP_CHUNK_BYTES).min(max_bytes as usize), 0);
+                map.read_exact_at_cancellable(reader, start as u64, &mut buf[start..], cancel)?;
+            }
+            check_cancel(cancel)?;
             Ok(buf)
         }
         _ => Ok(Vec::new()),
     }
 }
 
-fn assess_health(data: &DataSource, cluster_size: u32, bitmap: &[u8]) -> RecoveryHealth {
+fn assess_health(data: &DataSource, cluster_size: u32, bitmap: &[u8], cancel: &AtomicBool) -> RecoveryHealth {
     match data {
         DataSource::Resident(_) | DataSource::Empty => RecoveryHealth::Good,
         DataSource::Unsupported { .. } => RecoveryHealth::Unknown,
@@ -587,6 +659,9 @@ fn assess_health(data: &DataSource, cluster_size: u32, bitmap: &[u8]) -> Recover
             let cluster_size = u64::from(cluster_size);
 
             for extent in map.extents() {
+                if check_cancel(cancel).is_err() {
+                    return RecoveryHealth::Unknown;
+                }
                 let ExtentSource::Mapped { disk_offset } = extent.source else { continue };
                 let start_lcn = disk_offset / cluster_size;
                 let cluster_count = (extent.logical.end - extent.logical.start).div_ceil(cluster_size);

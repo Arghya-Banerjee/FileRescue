@@ -19,6 +19,8 @@ See the [recovery fixture guide](crates/filerescue-core/tests/RECOVERY_FIXTURES.
 
 For changes to output publication, run the [FR-006 Windows checks](crates/filerescue-core/tests/RECOVERY_FIXTURES.md#before-committing-fr-006) as well. The write-fault fixtures use a local NTFS temp directory and run without elevation.
 
+For changes to scan or recovery cancellation, progress, or background job handling, run the [FR-007 Windows checks](crates/filerescue-core/tests/RECOVERY_FIXTURES.md#before-committing-fr-007).
+
 ## Open a change
 
 Use [AGENTS.md](AGENTS.md) for the repository maintenance checklist before handing off a change.

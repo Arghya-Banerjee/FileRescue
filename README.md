@@ -50,6 +50,10 @@ To keep a readable prefix after a source read error, enable **Keep readable pref
 
 FileRescue checks NTFS geometry against the source before scanning. A volume image must include the declared NTFS byte range. On a live volume, Windows must report a volume length and logical sector geometry. Source read errors include the affected byte offset and length.
 
+Use **Cancel** during scanning or **Cancel Recovery** during export. FileRescue shows **Cancelling** while the current I/O operation settles. A cancelled scan can show entries whose paths and allocation checks were already resolved. Cancelling recovery discards the active staged file and keeps files already published.
+
+Recovery progress shows bytes **handled** in fully read or synthesized chunks, **written** to staging files, and **committed** under complete or explicit partial names. Written bytes can include a stage that is later discarded. The item count advances when an item finishes, fails or is skipped. Expand **File details** in the result banner to see failed, skipped and partial output details.
+
 The scanner skips torn NTFS records and records with invalid attributes. Recovery refuses files with missing initialized bytes. Declared sparse and uninitialized ranges recover as zeros. Compressed and encrypted streams, reparse points, offline files, and files requiring attribute-list assembly are unsupported. Recovery exports the ordinary unnamed stream when present. Alternate streams are omitted.
 
 ## What FileRescue supports

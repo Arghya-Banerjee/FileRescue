@@ -11,7 +11,7 @@ mod session;
 
 pub use io::{list_drives, DriveInfo, DriveKind, ImageFileReader, RawReader, VolumeReader};
 pub use ntfs::{
-    scan_ntfs, DataRun, DataSource, ExtentSource, NtfsBootSector, ScanProgress, ScanResult,
+    scan_ntfs, DataRun, DataSource, ExtentSource, NtfsBootSector, ScanProgress, ScanResult, ScanStage,
     StreamExtent, StreamMap,
 };
 pub use recovery::{
@@ -20,11 +20,16 @@ pub use recovery::{
 };
 pub use session::{ScanSession, ScanSource, SessionRecoveryPlan};
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use thiserror::Error;
 
 /// Errors returned by the FileRescue core engine.
 #[derive(Debug, Error)]
 pub enum RescueError {
+    #[error("Operation cancelled")]
+    Cancelled,
+
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 
@@ -64,6 +69,13 @@ pub enum RescueError {
 }
 
 pub type Result<T> = std::result::Result<T, RescueError>;
+
+pub(crate) fn check_cancel(cancel: &AtomicBool) -> Result<()> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(RescueError::Cancelled);
+    }
+    Ok(())
+}
 
 /// Estimated recoverability of a deleted file based on cluster allocation checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

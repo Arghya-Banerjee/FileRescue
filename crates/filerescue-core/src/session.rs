@@ -2,13 +2,13 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use crate::io::{volume_guid, ImageIdentity};
 use crate::recovery::OutputPlan;
 use crate::{
-    scan_ntfs, DeletedFile, ImageFileReader, NtfsBootSector, RawReader,
+    check_cancel, scan_ntfs, DeletedFile, ImageFileReader, NtfsBootSector, RawReader,
     RecoveryMode, RecoveryProgress, RecoverySummary, RescueError, Result, ScanProgress, ScanResult,
     VolumeReader,
 };
@@ -95,11 +95,14 @@ impl ScanSession {
         cancel: &AtomicBool,
         on_progress: impl FnMut(ScanProgress),
     ) -> Result<Self> {
+        check_cancel(cancel)?;
         let (source, root_prefix) = match source {
             ScanSource::Drive(letter) => {
                 let guid = volume_guid(letter)?;
+                check_cancel(cancel)?;
                 let reader = VolumeReader::open_by_guid(&guid)?;
                 let mut boot_sector = Box::new([0; 512]);
+                check_cancel(cancel)?;
                 reader.read_exact_at(0, boot_sector.as_mut())?;
                 (
                     OpenedSource::Volume {
@@ -114,6 +117,7 @@ impl ScanSession {
             ScanSource::Image(path) => {
                 let path = std::path::absolute(path)?;
                 let reader = ImageFileReader::open_pinned(&path)?;
+                check_cancel(cancel)?;
                 let identity = reader.identity()?;
                 (
                     OpenedSource::Image { path, identity, reader },
@@ -121,8 +125,11 @@ impl ScanSession {
                 )
             }
         };
-        let result = scan_ntfs(source.reader(), &root_prefix, cancel, on_progress)?;
-        source.verify()?;
+        let mut result = scan_ntfs(source.reader(), &root_prefix, cancel, on_progress)?;
+        if !result.cancelled && check_cancel(cancel).is_ok() {
+            source.verify()?;
+        }
+        result.cancelled |= cancel.load(Ordering::Relaxed);
         Ok(Self { source, result })
     }
 
