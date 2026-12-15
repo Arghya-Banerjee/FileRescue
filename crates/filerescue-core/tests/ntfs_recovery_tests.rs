@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use filerescue_core::{
     is_same_drive, list_drives, recover_items, scan_ntfs, validate_output_dir, DeletedFile,
     ImageFileReader, RawReader, RecoveryHealth, RecoverySummary, RescueError, Result, ScanResult,
-    ScanSession, ScanSource,
+    ScanSession, ScanSource, VolumeReader,
 };
 
 use support::{
@@ -211,6 +211,159 @@ fn replace_image(image_path: &Path, previous: &Path) {
     image[PHOTO_FIRST_OFFSET..PHOTO_FIRST_OFFSET + CLUSTER_SIZE].fill(0xa6);
     image[PHOTO_SECOND_OFFSET..PHOTO_SECOND_OFFSET + PHOTO_SIZE - CLUSTER_SIZE].fill(0xa6);
     fs::write(image_path, image).unwrap();
+}
+
+#[test]
+fn fr003_rejects_bad_boot_geometry_before_reading_mft() {
+    let invalid_fields: &[(usize, &[u8])] = &[
+        (11, &[0, 1]),      // 256-byte sector
+        (13, &[3]),         // Non-power-of-two sectors per cluster
+        (40, &[0xff; 8]),  // Volume length overflow
+        (48, &[0xff; 8]),  // MFT offset overflow
+        (64, &[0x80]),      // Signed exponent -128
+        (64, &[127]),       // Oversized positive record encoding
+        (64, &[0xff]),      // Record smaller than a fixup stride
+    ];
+    for &(offset, value) in invalid_fields {
+        let mut image = baseline_image();
+        image[offset..offset + value.len()].copy_from_slice(value);
+        let mut reader = MemoryReader::new(&image);
+        reader.unreadable = Some(SECTOR_SIZE..image.len());
+        let err = scan_ntfs(&reader, SOURCE_ROOT, &AtomicBool::new(false), |_| {
+            panic!("MFT scan started with invalid boot geometry")
+        }).unwrap_err();
+        assert!(matches!(err, RescueError::InvalidFilesystem(_)), "boot byte {offset}: {err}");
+    }
+}
+
+#[test]
+fn fr003_accepts_4k_image_sectors_and_large_cluster_encoding() {
+    let mut image = baseline_image();
+    image[11..13].copy_from_slice(&4096_u16.to_le_bytes());
+    image[13] = 1;
+    let sectors = image.len() as u64 / 4096;
+    image[40..48].copy_from_slice(&sectors.to_le_bytes());
+    let result = scan(&MemoryReader::new(&image));
+    assert_eq!(result.boot.bytes_per_sector, 4096);
+    assert_eq!(candidate(&result, NOTES_ID).name, NOTES_NAME);
+
+    image[11..13].copy_from_slice(&512_u16.to_le_bytes());
+    image[13] = (-8_i8) as u8; // 256 sectors per cluster
+    image[40..48].copy_from_slice(&2048_u64.to_le_bytes());
+    let boot = filerescue_core::NtfsBootSector::parse(&image).unwrap();
+    assert_eq!(boot.cluster_size, 128 * 1024);
+}
+
+#[test]
+fn fr003_rejects_truncated_images_and_reports_failed_read_ranges() {
+    let scratch = ScratchDir::new();
+    let path = scratch.path().join("truncated.img");
+    let mut image = baseline_image();
+    image.pop();
+    fs::write(&path, &image).unwrap();
+    let reader = ImageFileReader::open(path).unwrap();
+    let err = scan_ntfs(&reader, SOURCE_ROOT, &AtomicBool::new(false), |_| {}).unwrap_err();
+    assert!(matches!(err, RescueError::InvalidFilesystem(message) if message.contains("source contains")));
+
+    let last = image.len() as u64 - 1;
+    let mut tail = [0; 2];
+    reader.read_exact_at(last, &mut tail[..1]).unwrap();
+    assert_eq!(tail[0], *image.last().unwrap());
+    let err = reader.read_exact_at(last, &mut tail).unwrap_err();
+    assert!(matches!(err, RescueError::ReadRange { offset, length: 2, source }
+        if offset == last && source.kind() == std::io::ErrorKind::UnexpectedEof));
+
+    let image = baseline_image();
+    let mut reader = MemoryReader::new(&image);
+    let mft_offset = 4 * CLUSTER_SIZE;
+    reader.unreadable = Some(mft_offset..mft_offset + SECTOR_SIZE);
+    let err = scan_ntfs(&reader, SOURCE_ROOT, &AtomicBool::new(false), |_| {}).unwrap_err();
+    assert!(matches!(err, RescueError::ReadRange { offset, length: 1024, source }
+        if offset == mft_offset as u64 && source.kind() == std::io::ErrorKind::Other));
+}
+
+#[test]
+fn fr003_checks_mft_size_vcn_and_physical_volume_bounds() {
+    // The fixture's first MFT attribute is a resident filename followed by nonresident data.
+    let mft_start = 4 * CLUSTER_SIZE;
+    let first_attr = mft_start + 56;
+    let baseline = baseline_image();
+    let name_size = u32::from_le_bytes(baseline[first_attr + 4..first_attr + 8].try_into().unwrap());
+    let data_attr = first_attr + name_size as usize;
+    for (offset, value) in [
+        (data_attr + 16, 1),                             // Base stream starts after VCN zero
+        (data_attr + 24, u64::MAX),                      // Last VCN arithmetic overflow
+        (data_attr + 48, 9 * CLUSTER_SIZE as u64),       // MFT stream exceeds its mapped bytes
+        (data_attr + 48, 8 * CLUSTER_SIZE as u64 - 1),   // Partial MFT record
+        (40, 11 * (CLUSTER_SIZE / SECTOR_SIZE) as u64), // MFT run crosses the declared volume
+    ] {
+        let mut image = baseline.clone();
+        image[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+        let err = scan_ntfs(&MemoryReader::new(&image), SOURCE_ROOT, &AtomicBool::new(false), |_| {
+            panic!("MFT scan started with invalid metadata")
+        }).unwrap_err();
+        assert!(matches!(err, RescueError::InvalidFilesystem(_)), "metadata byte {offset}: {err}");
+    }
+
+    // Backing bytes exist for the photo, but its second run starts past the declared NTFS end.
+    let mut image = baseline;
+    image[40..48].copy_from_slice(&(40 * (CLUSTER_SIZE / SECTOR_SIZE) as u64).to_le_bytes());
+    let result = scan(&MemoryReader::new(&image));
+    assert_eq!(candidate(&result, NOTES_ID).name, NOTES_NAME);
+    assert!(result.deleted_items.iter().all(|item| item.id != PHOTO_ID as u64));
+}
+
+#[test]
+fn fr003_rejects_invalid_run_arithmetic() {
+    use filerescue_core::ntfs::{parse_data_runs, read_from_runs};
+    use filerescue_core::DataRun;
+
+    assert!(parse_data_runs(&[0x11, 1, 0xff, 0]).is_err()); // Negative physical LCN
+    let mut overflow = vec![0x81, 1];
+    overflow.extend_from_slice(&i64::MAX.to_le_bytes());
+    overflow.extend_from_slice(&[0x11, 1, 1, 0]);
+    assert!(parse_data_runs(&overflow).is_err());
+
+    let image = baseline_image();
+    let reader = MemoryReader::new(&image);
+    let run = DataRun { lcn: Some(u64::MAX), cluster_count: 1 };
+    let sparse = DataRun { lcn: None, cluster_count: u64::MAX };
+    let mut out = [0; 2];
+    assert!(read_from_runs(&reader, CLUSTER_SIZE as u32, &[run], 0, &mut out).is_err());
+    assert!(read_from_runs(&reader, CLUSTER_SIZE as u32, &[sparse], 0, &mut out).is_err());
+    assert!(read_from_runs(&reader, CLUSTER_SIZE as u32, &[], u64::MAX, &mut out).is_err());
+}
+
+#[test]
+#[ignore = "requires Administrator and a disposable mounted NTFS volume"]
+fn fr003_live_volume_tail() {
+    let drive = std::env::var("FILERESCUE_TEST_DRIVE").expect("set FILERESCUE_TEST_DRIVE");
+    assert!(drive.len() == 1 && drive.as_bytes()[0].is_ascii_alphabetic());
+    let expected_sector: u32 = std::env::var("FILERESCUE_TEST_LOGICAL_SECTOR")
+        .expect("set FILERESCUE_TEST_LOGICAL_SECTOR").parse().unwrap();
+    let reader = VolumeReader::open(drive.chars().next().unwrap().to_ascii_uppercase()).unwrap();
+    let sector = reader.sector_size();
+    assert_eq!(sector, expected_sector);
+    let length = reader.total_size().unwrap();
+    let mut boot = [0; 512];
+    reader.read_exact_at(0, &mut boot).unwrap();
+    let boot = filerescue_core::NtfsBootSector::parse(&boot).unwrap();
+    assert_eq!(u32::from(boot.bytes_per_sector), sector);
+
+    let mut aligned = vec![0; 2 * sector as usize];
+    let tail_start = length - aligned.len() as u64;
+    reader.read_exact_at(tail_start, &mut aligned).unwrap();
+    let mut unaligned = vec![0; aligned.len() - 3];
+    reader.read_exact_at(tail_start + 3, &mut unaligned).unwrap();
+    assert_eq!(unaligned.as_slice(), &aligned[3..]);
+
+    let mut last = [0; 1];
+    reader.read_exact_at(length - 1, &mut last).unwrap();
+    assert_eq!(Some(&last[0]), aligned.last());
+    let err = reader.read_exact_at(length, &mut last).unwrap_err();
+    assert!(matches!(err, RescueError::ReadRange { offset, length: 1, source }
+        if offset == length && source.kind() == std::io::ErrorKind::UnexpectedEof));
+    println!("Volume {drive}: {length} bytes, {sector}-byte logical sectors");
 }
 
 // These tests specify the safe behavior for later roadmap items.

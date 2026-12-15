@@ -23,6 +23,14 @@ pub enum RescueError {
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 
+    #[error("Source read at byte {offset} ({length} bytes): {source}")]
+    ReadRange {
+        offset: u64,
+        length: usize,
+        #[source]
+        source: std::io::Error,
+    },
+
     #[error("Access denied. Please run FileRescue as Administrator.")]
     AccessDenied,
 

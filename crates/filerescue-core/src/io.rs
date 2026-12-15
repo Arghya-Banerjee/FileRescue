@@ -1,13 +1,16 @@
 //! Raw Windows drive/volume I/O, sector-aligned reads, and drive enumeration.
 
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
 use std::path::Path;
 use std::sync::Mutex;
 
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, HANDLE, INVALID_HANDLE_VALUE};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_CALL_NOT_IMPLEMENTED, ERROR_INVALID_FUNCTION,
+    ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, HANDLE, INVALID_HANDLE_VALUE,
+};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FileIdInfo, GetDiskFreeSpaceExW, GetDriveTypeW, GetFileInformationByHandleEx, GetLogicalDrives,
     GetVolumeInformationW, GetVolumeNameForVolumeMountPointW, ReadFile, SetFilePointerEx,
@@ -15,9 +18,10 @@ use windows::Win32::Storage::FileSystem::{
     FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows::Win32::System::Ioctl::{
-    PropertyStandardQuery, StorageDeviceSeekPenaltyProperty, DEVICE_SEEK_PENALTY_DESCRIPTOR,
-    DISK_GEOMETRY_EX, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX, IOCTL_STORAGE_QUERY_PROPERTY,
-    STORAGE_PROPERTY_QUERY,
+    PropertyStandardQuery, StorageAccessAlignmentProperty, StorageDeviceSeekPenaltyProperty,
+    DEVICE_SEEK_PENALTY_DESCRIPTOR, DISK_GEOMETRY, FSCTL_ALLOW_EXTENDED_DASD_IO,
+    GET_LENGTH_INFORMATION, IOCTL_DISK_GET_DRIVE_GEOMETRY, IOCTL_DISK_GET_LENGTH_INFO,
+    IOCTL_STORAGE_QUERY_PROPERTY, STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR, STORAGE_PROPERTY_QUERY,
 };
 use windows::Win32::System::IO::DeviceIoControl;
 
@@ -68,8 +72,13 @@ pub struct DriveInfo {
 
 /// Abstraction over a raw block device or disk image file.
 pub trait RawReader: Send + Sync {
-    /// Physical or logical sector size in bytes (typically 512 or 4096).
+    /// Logical transfer sector size in bytes, or a nominal size for byte-addressable readers.
     fn sector_size(&self) -> u32;
+
+    /// Actual device logical sector size when the reader requires aligned transfers.
+    fn device_sector_size(&self) -> Option<u32> {
+        None
+    }
 
     /// Total readable size in bytes, if known.
     fn total_size(&self) -> Option<u64>;
@@ -196,7 +205,7 @@ fn open_volume_handle(path: &str) -> Result<HANDLE> {
             if e.code() == ERROR_ACCESS_DENIED.to_hresult() {
                 Err(RescueError::AccessDenied)
             } else {
-                Err(std::io::Error::from_raw_os_error(e.code().0).into())
+                Err(native_io_error(e).into())
             }
         }
     }
@@ -246,168 +255,244 @@ impl Drop for HandleGuard {
     }
 }
 
+const MAX_READ_CHUNK: usize = 4 * 1024 * 1024;
+
+pub(crate) fn valid_sector_size(size: u32) -> bool {
+    (512..=4096).contains(&size) && size.is_power_of_two()
+}
+
+fn native_io_error(error: windows::core::Error) -> io::Error {
+    let code = error.code().0 as u32;
+    // HRESULT_FROM_WIN32 stores the original Win32 error in the low 16 bits.
+    let native = if code >> 16 == 0x8007 { code & 0xffff } else { code };
+    io::Error::from_raw_os_error(native as i32)
+}
+
+fn checked_read_end(offset: u64, length: usize, limit: Option<u64>) -> io::Result<u64> {
+    let end = offset
+        .checked_add(length as u64)
+        .filter(|&end| end <= i64::MAX as u64)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "read offset overflow"))?;
+    if limit.is_some_and(|size| end > size) {
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "read exceeds source length"));
+    }
+    Ok(end)
+}
+
+fn read_error(offset: u64, length: usize, source: io::Error) -> RescueError {
+    RescueError::ReadRange { offset, length, source }
+}
+
+/// Retain byte ranges even for readers implemented outside this crate.
+pub(crate) fn read_source(reader: &dyn RawReader, offset: u64, buf: &mut [u8]) -> Result<()> {
+    checked_read_end(offset, buf.len(), reader.total_size())
+        .map_err(|error| read_error(offset, buf.len(), error))?;
+    reader.read_exact_at(offset, buf).map_err(|error| match error {
+        RescueError::Io(source) => read_error(offset, buf.len(), source),
+        other => other,
+    })
+}
+
+#[derive(Clone, Copy)]
+struct VolumeGeometry {
+    logical_sector: u32,
+    buffer_alignment: u32,
+    length: u64,
+}
+
 // SAFETY: Access to the underlying HANDLE is serialized through a Mutex in VolumeReader.
 unsafe impl Send for VolumeReader {}
 unsafe impl Sync for VolumeReader {}
 
-/// Sector-aligned raw reader for a live Windows volume (`\\.\X:`).
+/// Sector-aligned raw reader for a live Windows volume.
 pub struct VolumeReader {
-    handle: Mutex<HANDLE>,
-    sector_size: u32,
-    total_size: Option<u64>,
-}
-
-impl Drop for VolumeReader {
-    fn drop(&mut self) {
-        if let Ok(h) = self.handle.lock() {
-            if *h != INVALID_HANDLE_VALUE && !h.is_invalid() {
-                unsafe {
-                    let _ = CloseHandle(*h);
-                }
-            }
-        }
-    }
+    handle: Mutex<HandleGuard>,
+    geometry: VolumeGeometry,
 }
 
 impl VolumeReader {
     /// Opens a Windows volume in read-only mode (requires Administrator privileges).
     pub fn open(letter: char) -> Result<Self> {
-        Ok(Self::from_handle(open_raw_volume_handle(letter)?))
+        Self::from_handle(open_raw_volume_handle(letter)?)
     }
 
     pub(crate) fn open_by_guid(guid: &str) -> Result<Self> {
         // CreateFile opens the volume itself when the GUID path has no trailing backslash.
-        let handle = open_volume_handle(guid.trim_end_matches('\\'))?;
-        Ok(Self::from_handle(handle))
+        Self::from_handle(open_volume_handle(guid.trim_end_matches(std::path::MAIN_SEPARATOR))?)
     }
 
-    fn from_handle(handle: HANDLE) -> Self {
-        let (sector_size, total_size) = query_geometry(handle).unwrap_or((512, None));
-        Self {
-            handle: Mutex::new(handle),
-            sector_size: sector_size.max(512),
-            total_size,
-        }
-    }
-
-    fn read_aligned_block(&self, aligned_offset: u64, buf: &mut [u8]) -> Result<()> {
-        let guard = self
-            .handle
-            .lock()
-            .map_err(|_| std::io::Error::other("Volume handle lock poisoned"))?;
-        let handle = *guard;
-
-        let mut new_pos = 0i64;
+    fn from_handle(handle: HANDLE) -> Result<Self> {
+        let guard = HandleGuard(handle);
+        let geometry = query_geometry(handle)?;
+        // The read-only handle can now reach the final sectors. Our length check
+        // applies to every request, including its rounded transfer window.
+        let mut returned = 0;
         unsafe {
-            SetFilePointerEx(handle, aligned_offset as i64, Some(&mut new_pos), FILE_BEGIN)
-                .map_err(|e| std::io::Error::from_raw_os_error(e.code().0))?;
+            DeviceIoControl(
+                handle,
+                FSCTL_ALLOW_EXTENDED_DASD_IO,
+                None,
+                0,
+                None,
+                0,
+                Some(&mut returned),
+                None,
+            )
         }
-
-        let mut total_read = 0usize;
-        while total_read < buf.len() {
-            let mut bytes_read = 0u32;
-            unsafe {
-                ReadFile(
-                    handle,
-                    Some(&mut buf[total_read..]),
-                    Some(&mut bytes_read),
-                    None,
-                )
-                .map_err(|e| std::io::Error::from_raw_os_error(e.code().0))?;
-            }
-            if bytes_read == 0 {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "Unexpected EOF while reading raw volume",
-                )
-                .into());
-            }
-            total_read += bytes_read as usize;
-        }
-        Ok(())
+        .map_err(native_io_error)?;
+        Ok(Self { handle: Mutex::new(guard), geometry })
     }
 }
 
-fn query_geometry(handle: HANDLE) -> Option<(u32, Option<u64>)> {
-    let mut geom = DISK_GEOMETRY_EX::default();
-    let mut returned = 0u32;
-    let ok = unsafe {
+fn query_geometry(handle: HANDLE) -> io::Result<VolumeGeometry> {
+    let mut alignment = STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR::default();
+    let alignment_size = std::mem::size_of_val(&alignment) as u32;
+    let query = STORAGE_PROPERTY_QUERY {
+        PropertyId: StorageAccessAlignmentProperty,
+        QueryType: PropertyStandardQuery,
+        AdditionalParameters: [0],
+    };
+    let mut returned = 0;
+    let alignment_result = unsafe {
         DeviceIoControl(
             handle,
-            IOCTL_DISK_GET_DRIVE_GEOMETRY_EX,
-            None,
-            0,
-            Some((&mut geom as *mut DISK_GEOMETRY_EX).cast()),
-            std::mem::size_of::<DISK_GEOMETRY_EX>() as u32,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            Some((&query as *const STORAGE_PROPERTY_QUERY).cast()),
+            std::mem::size_of_val(&query) as u32,
+            Some((&mut alignment as *mut STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR).cast()),
+            alignment_size,
             Some(&mut returned),
             None,
         )
     };
-    if ok.is_ok() {
-        let bps = geom.Geometry.BytesPerSector;
-        let size = geom.DiskSize as u64;
-        Some((if bps > 0 { bps } else { 512 }, if size > 0 { Some(size) } else { None }))
-    } else {
-        None
+    let (logical_sector, buffer_alignment) = match alignment_result {
+        Ok(()) => {
+            if returned < alignment_size || alignment.Size < alignment_size {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "Incomplete storage alignment data"));
+            }
+            (alignment.BytesPerLogicalSector, alignment.BytesPerPhysicalSector)
+        }
+        Err(error) => {
+            let error = native_io_error(error);
+            // Some volume drivers expose only the older logical geometry query.
+            if ![
+                ERROR_INVALID_FUNCTION,
+                ERROR_NOT_SUPPORTED,
+                ERROR_INVALID_PARAMETER,
+                ERROR_CALL_NOT_IMPLEMENTED,
+            ]
+            .iter()
+            .any(|code| error.raw_os_error() == Some(code.0 as i32))
+            {
+                return Err(error);
+            }
+            let mut disk = DISK_GEOMETRY::default();
+            unsafe { query_volume_info(handle, IOCTL_DISK_GET_DRIVE_GEOMETRY, &mut disk)? };
+            (disk.BytesPerSector, 4096)
+        }
+    };
+    let mut size = GET_LENGTH_INFORMATION::default();
+    unsafe { query_volume_info(handle, IOCTL_DISK_GET_LENGTH_INFO, &mut size)? };
+    if !valid_sector_size(logical_sector)
+        || !buffer_alignment.is_power_of_two()
+        || buffer_alignment < logical_sector
+        || buffer_alignment as usize > MAX_READ_CHUNK
+        || size.Length <= 0
+        || size.Length as u64 % u64::from(logical_sector) != 0
+    {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "Invalid raw volume geometry or length"));
     }
+    Ok(VolumeGeometry { logical_sector, buffer_alignment, length: size.Length as u64 })
+}
+
+// Safety: the output type must match the IOCTL and allow every returned bit pattern.
+unsafe fn query_volume_info<T>(handle: HANDLE, code: u32, info: &mut T) -> io::Result<()> {
+    let size = std::mem::size_of_val(info) as u32;
+    let mut returned = 0;
+    unsafe {
+        DeviceIoControl(handle, code, None, 0, Some((info as *mut T).cast()), size,
+            Some(&mut returned), None)
+    }
+    .map_err(native_io_error)?;
+    if returned < size {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "Incomplete raw volume geometry or length"));
+    }
+    Ok(())
+}
+
+fn read_aligned_block(handle: HANDLE, offset: u64, buf: &mut [u8]) -> Result<()> {
+    let length = buf.len();
+    unsafe { SetFilePointerEx(handle, offset as i64, None, FILE_BEGIN) }
+        .map_err(|error| read_error(offset, length, native_io_error(error)))?;
+
+    let mut bytes_read = 0;
+    unsafe { ReadFile(handle, Some(buf), Some(&mut bytes_read), None) }
+        .map_err(|error| read_error(offset, length, native_io_error(error)))?;
+    let bytes_read = bytes_read as usize;
+    if bytes_read < length {
+        return Err(read_error(
+            offset + bytes_read as u64,
+            length - bytes_read,
+            io::Error::new(io::ErrorKind::UnexpectedEof, "short raw volume read"),
+        ));
+    }
+    Ok(())
+}
+
+fn read_volume_range(
+    geometry: VolumeGeometry,
+    offset: u64,
+    buf: &mut [u8],
+    mut read_block: impl FnMut(u64, &mut [u8]) -> Result<()>,
+) -> Result<()> {
+    if buf.is_empty() {
+        return Ok(());
+    }
+    let end = checked_read_end(offset, buf.len(), Some(geometry.length))
+        .map_err(|error| read_error(offset, buf.len(), error))?;
+    let sector = u64::from(geometry.logical_sector);
+    let mut start = offset / sector * sector;
+    // The known volume length is sector-aligned, so rounding up stays within it.
+    let aligned_end = end.div_ceil(sector) * sector;
+    let scratch_len = (aligned_end - start).min(MAX_READ_CHUNK as u64) as usize;
+    let alignment = geometry.buffer_alignment as usize;
+    let mut scratch = vec![0; scratch_len + alignment - 1];
+    let padding = scratch.as_ptr().align_offset(alignment);
+    let scratch = &mut scratch[padding..padding + scratch_len];
+
+    let mut written = 0;
+    let mut prefix = (offset - start) as usize;
+    while start < aligned_end {
+        let chunk_len = (aligned_end - start).min(scratch_len as u64) as usize;
+        read_block(start, &mut scratch[..chunk_len])?;
+        let copy_len = (chunk_len - prefix).min(buf.len() - written);
+        buf[written..written + copy_len].copy_from_slice(&scratch[prefix..prefix + copy_len]);
+        written += copy_len;
+        start += chunk_len as u64;
+        prefix = 0;
+    }
+    Ok(())
 }
 
 impl RawReader for VolumeReader {
     fn sector_size(&self) -> u32 {
-        self.sector_size
+        self.geometry.logical_sector
+    }
+
+    fn device_sector_size(&self) -> Option<u32> {
+        Some(self.sector_size())
     }
 
     fn total_size(&self) -> Option<u64> {
-        self.total_size
+        Some(self.geometry.length)
     }
 
     fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
-        if buf.is_empty() {
-            return Ok(());
-        }
-
-        let sector = self.sector_size as u64;
-        let aligned_start = (offset / sector) * sector;
-        let prefix = (offset - aligned_start) as usize;
-        let total_needed = prefix + buf.len();
-        let aligned_len = total_needed.div_ceil(sector as usize) * (sector as usize);
-
-        // Read in up to 4 MiB aligned chunks to avoid huge temporary allocations.
-        const MAX_CHUNK: usize = 4 * 1024 * 1024;
-        let max_aligned_chunk = (MAX_CHUNK / sector as usize).max(1) * (sector as usize);
-
-        if aligned_len <= max_aligned_chunk {
-            let mut scratch = vec![0u8; aligned_len];
-            self.read_aligned_block(aligned_start, &mut scratch)?;
-            buf.copy_from_slice(&scratch[prefix..prefix + buf.len()]);
-            return Ok(());
-        }
-
-        let mut dst_pos = 0usize;
-        let mut cur_aligned_offset = aligned_start;
-        let mut first_prefix = prefix;
-        let mut scratch = vec![0u8; max_aligned_chunk];
-
-        while dst_pos < buf.len() {
-            let remaining_needed = first_prefix + (buf.len() - dst_pos);
-            let chunk_len = remaining_needed
-                .div_ceil(sector as usize)
-                .saturating_mul(sector as usize)
-                .min(max_aligned_chunk);
-
-            self.read_aligned_block(cur_aligned_offset, &mut scratch[..chunk_len])?;
-
-            let avail = chunk_len - first_prefix;
-            let to_copy = avail.min(buf.len() - dst_pos);
-            buf[dst_pos..dst_pos + to_copy]
-                .copy_from_slice(&scratch[first_prefix..first_prefix + to_copy]);
-
-            dst_pos += to_copy;
-            cur_aligned_offset += chunk_len as u64;
-            first_prefix = 0;
-        }
-
-        Ok(())
+        let handle = self.handle.lock()
+            .map_err(|_| io::Error::other("Volume handle lock poisoned"))?;
+        read_volume_range(self.geometry, offset, buf, |start, block| {
+            read_aligned_block(handle.0, start, block)
+        })
     }
 }
 
@@ -484,12 +569,57 @@ impl RawReader for ImageFileReader {
     }
 
     fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
-        let mut f = self
-            .file
-            .lock()
-            .map_err(|_| std::io::Error::other("Image file lock poisoned"))?;
-        f.seek(SeekFrom::Start(offset))?;
-        f.read_exact(buf)?;
-        Ok(())
+        if buf.is_empty() {
+            return Ok(());
+        }
+        let length = buf.len();
+        let with_range = |error| read_error(offset, length, error);
+        checked_read_end(offset, length, Some(self.total_size)).map_err(with_range)?;
+        let mut f = self.file.lock()
+            .map_err(|_| io::Error::other("Image file lock poisoned"))
+            .map_err(with_range)?;
+        f.seek(SeekFrom::Start(offset)).map_err(with_range)?;
+        f.read_exact(buf).map_err(with_range)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fr003_volume_transfers_align_and_stop_at_the_tail() {
+        for (logical, physical) in [(512, 512), (512, 4096), (4096, 4096)] {
+            let length = MAX_READ_CHUNK as u64 + u64::from(logical);
+            let geometry = VolumeGeometry { logical_sector: logical, buffer_alignment: physical, length };
+            let mut out = vec![0; length as usize - 3];
+            let mut calls = Vec::new();
+            let expected_byte = |offset: u64| (offset % 251) as u8;
+            read_volume_range(geometry, 3, &mut out, |offset, block| {
+                assert_eq!(offset % u64::from(logical), 0);
+                assert_eq!(block.len() % logical as usize, 0);
+                assert_eq!(block.as_ptr() as usize % physical as usize, 0);
+                assert!(offset + block.len() as u64 <= length);
+                calls.push((offset, block.len()));
+                for (i, byte) in block.iter_mut().enumerate() {
+                    *byte = expected_byte(offset + i as u64);
+                }
+                Ok(())
+            }).unwrap();
+            assert_eq!(calls, [(0, MAX_READ_CHUNK), (MAX_READ_CHUNK as u64, logical as usize)]);
+            assert!(out.iter().copied().eq((3..length).map(expected_byte)));
+
+            let err = read_volume_range(geometry, length - 1, &mut [0; 2], |_, _| {
+                panic!("out-of-bounds read reached the device")
+            }).unwrap_err();
+            assert!(matches!(err, RescueError::ReadRange { offset, length: 2, source }
+                if offset == geometry.length - 1 && source.kind() == io::ErrorKind::UnexpectedEof));
+        }
+    }
+
+    #[test]
+    fn fr003_preserves_win32_error_codes() {
+        let error = windows::core::Error::from_hresult(ERROR_ACCESS_DENIED.to_hresult());
+        assert_eq!(native_io_error(error).raw_os_error(), Some(5));
     }
 }
