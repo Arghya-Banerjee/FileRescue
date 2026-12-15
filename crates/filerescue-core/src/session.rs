@@ -10,7 +10,7 @@ use crate::recovery::OutputPlan;
 use crate::{
     check_cancel, scan_ntfs, DeletedFile, ImageFileReader, NtfsBootSector, RawReader,
     RecoveryMode, RecoveryProgress, RecoverySummary, RescueError, Result, ScanProgress, ScanResult,
-    VolumeReader,
+    StorageCapabilities, VolumeReader,
 };
 
 /// User-selected location for a new scan.
@@ -25,6 +25,7 @@ enum OpenedSource {
         letter: char,
         guid: String,
         reader: VolumeReader,
+        storage: StorageCapabilities,
         boot_sector: Box<[u8; 512]>,
     },
     Image {
@@ -49,6 +50,7 @@ impl OpenedSource {
                 guid,
                 reader,
                 boot_sector,
+                ..
             } => {
                 let current_guid = volume_guid(*letter).map_err(source_unavailable)?;
                 if current_guid != *guid {
@@ -101,6 +103,7 @@ impl ScanSession {
                 let guid = volume_guid(letter)?;
                 check_cancel(cancel)?;
                 let reader = VolumeReader::open_by_guid(&guid)?;
+                let storage = reader.storage_capabilities();
                 let mut boot_sector = Box::new([0; 512]);
                 check_cancel(cancel)?;
                 reader.read_exact_at(0, boot_sector.as_mut())?;
@@ -109,6 +112,7 @@ impl ScanSession {
                         letter,
                         guid,
                         reader,
+                        storage,
                         boot_sector,
                     },
                     format!("{letter}:\\"),
@@ -139,6 +143,17 @@ impl ScanSession {
 
     pub fn boot(&self) -> &NtfsBootSector {
         &self.result.boot
+    }
+
+    pub fn allocation_observed_at(&self) -> std::time::SystemTime {
+        self.result.allocation_observed_at
+    }
+
+    pub fn storage_capabilities(&self) -> Option<StorageCapabilities> {
+        match &self.source {
+            OpenedSource::Volume { storage, .. } => Some(*storage),
+            OpenedSource::Image { .. } => None,
+        }
     }
 
     pub fn cancelled(&self) -> bool {

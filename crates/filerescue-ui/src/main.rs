@@ -134,7 +134,7 @@ struct FileRescueApp {
     // Filters
     search_query: String,
     category_filter: CategoryFilter,
-    good_health_only: bool,
+    no_conflict_only: bool,
     filtered_indices: Vec<usize>,
     filters_dirty: bool,
 
@@ -143,7 +143,7 @@ struct FileRescueApp {
     recovery_progress: Option<RecoveryProgress>,
     recovery_started_at: Option<Instant>,
     last_summary: Option<RecoverySummary>,
-    recovery_issues: Vec<String>,
+    recovery_details: Vec<String>,
 
     // Status / errors
     status_banner: Option<(BannerKind, String)>,
@@ -170,14 +170,14 @@ impl FileRescueApp {
             selected_ids: HashSet::new(),
             search_query: String::new(),
             category_filter: CategoryFilter::All,
-            good_health_only: false,
+            no_conflict_only: false,
             filtered_indices: Vec::new(),
             filters_dirty: true,
             recovering: false,
             recovery_progress: None,
             recovery_started_at: None,
             last_summary: None,
-            recovery_issues: Vec::new(),
+            recovery_details: Vec::new(),
             status_banner: None,
             pending_recovery: None,
             cancel_flag: Arc::new(AtomicBool::new(false)),
@@ -204,7 +204,7 @@ impl FileRescueApp {
         self.filters_dirty = true;
         self.pending_recovery = None;
         self.last_summary = None;
-        self.recovery_issues.clear();
+        self.recovery_details.clear();
         self.status_banner = None;
     }
 
@@ -223,7 +223,7 @@ impl FileRescueApp {
             if !self.category_filter.matches(item) {
                 continue;
             }
-            if self.good_health_only && item.health != RecoveryHealth::Good {
+            if self.no_conflict_only && item.health != RecoveryHealth::Good {
                 continue;
             }
             if !query.is_empty()
@@ -314,7 +314,7 @@ impl FileRescueApp {
         self.recovery_progress = None;
         self.recovery_started_at = Some(Instant::now());
         self.last_summary = None;
-        self.recovery_issues.clear();
+        self.recovery_details.clear();
         self.status_banner = None;
 
         let cancel = Arc::new(AtomicBool::new(false));
@@ -412,19 +412,23 @@ impl FileRescueApp {
                     let (mut partial, mut failed, mut skipped, mut cancelled) = (0, 0, 0, 0);
                     for outcome in &summary.outcomes {
                         match &outcome.status {
+                            RecoveryStatus::Complete { path, sha256: Some(sha256), .. } => {
+                                self.recovery_details.push(format!("Exported · {} · SHA-256 {} · Original unverified",
+                                    path.display(), digest_hex(sha256)));
+                            }
                             RecoveryStatus::Complete { .. } => {}
-                            RecoveryStatus::Partial { path, bytes, reason } => {
+                            RecoveryStatus::Partial { path, bytes, reason, sha256 } => {
                                 partial += 1;
-                                self.recovery_issues.push(format!("Partial · {} saved as {} ({}) — {reason}",
-                                    outcome.source_path, path.display(), format_bytes(*bytes)));
+                                self.recovery_details.push(format!("Partial · {} saved as {} ({}) — {reason} · SHA-256 {}",
+                                    outcome.source_path, path.display(), format_bytes(*bytes), digest_hex(sha256)));
                             }
                             RecoveryStatus::Failed { reason } => {
                                 failed += 1;
-                                self.recovery_issues.push(format!("Failed · {} — {reason}", outcome.source_path));
+                                self.recovery_details.push(format!("Failed · {} — {reason}", outcome.source_path));
                             }
                             RecoveryStatus::Skipped { reason } => {
                                 skipped += 1;
-                                self.recovery_issues.push(format!("Skipped · {} — {reason}", outcome.source_path));
+                                self.recovery_details.push(format!("Skipped · {} — {reason}", outcome.source_path));
                             }
                             RecoveryStatus::Cancelled => cancelled += 1,
                         }
@@ -434,7 +438,7 @@ impl FileRescueApp {
                     } else if failed + skipped + partial != 0 {
                         (BannerKind::Error, "Recovery finished with issues")
                     } else {
-                        (BannerKind::Success, "Recovery complete")
+                        (BannerKind::Success, "Export complete")
                     };
                     let msg = format!(
                         "{title} · {} files · {} folders · {partial} partial · {failed} failed · {skipped} skipped · {cancelled} cancelled\n{} handled · {} written · {} committed",
@@ -688,24 +692,10 @@ impl eframe::App for FileRescueApp {
                                         .size(13.0)
                                         .color(p.text_secondary),
                                     );
-                                    if drive.is_ssd_trim == Some(true) {
-                                        ui.add_space(6.0);
-                                        egui::Frame::new()
-                                            .fill(p.amber_bg)
-                                            .corner_radius(8)
-                                            .inner_margin(Margin::symmetric(8, 5))
-                                            .show(ui, |ui| {
-                                                ui.set_width(ui.available_width());
-                                                ui.label(
-                                                    RichText::new(
-                                                        "SSD (TRIM active) — recovery may be limited",
-                                                    )
-                                                    .size(12.5)
-                                                    .strong()
-                                                    .color(p.amber),
-                                                );
-                                            });
-                                    }
+                                    ui.label(RichText::new(format!("{} · {}",
+                                        drive.storage.trim_label(), drive.storage.seek_label()))
+                                        .size(12.5).color(p.text_secondary))
+                                        .on_hover_text("Device properties are independent of deleted-file content.");
                                 })
                                 .response;
 
@@ -810,6 +800,16 @@ impl eframe::App for FileRescueApp {
                         }
                     }
                 });
+
+                if let Some(session) = &self.session {
+                    let age = observation_age(session.allocation_observed_at());
+                    let observation = match session.storage_capabilities() {
+                        Some(storage) => format!("Live volume · {} · {} (observed {}) · Bitmap observed {}",
+                            storage.trim_label(), storage.seek_label(), observation_age(storage.observed_at), age),
+                        None => format!("Volume image · Bitmap observed {age}"),
+                    };
+                    ui.label(RichText::new(observation).size(12.5).color(p.text_secondary));
+                }
 
                 if let Some(prog) = &self.scan_progress {
                     if self.scanning {
@@ -1056,13 +1056,13 @@ impl eframe::App for FileRescueApp {
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.label(RichText::new(msg).size(14.5).strong().color(text_c));
-                            if !self.recovery_issues.is_empty() {
+                            if !self.recovery_details.is_empty() {
                                 ui.collapsing("File details", |ui| {
                                     let row_height = ui.text_style_height(&egui::TextStyle::Body);
                                     egui::ScrollArea::vertical().max_height(144.0)
-                                        .show_rows(ui, row_height, self.recovery_issues.len(), |ui, rows| {
+                                        .show_rows(ui, row_height, self.recovery_details.len(), |ui, rows| {
                                             for row in rows {
-                                                let detail = self.recovery_issues[row].as_str();
+                                                let detail = self.recovery_details[row].as_str();
                                                 ui.add(egui::Label::new(detail).truncate()).on_hover_text(detail);
                                             }
                                         });
@@ -1128,8 +1128,8 @@ impl eframe::App for FileRescueApp {
                             ui.add_space(6.0);
                             if ui
                                 .checkbox(
-                                    &mut self.good_health_only,
-                                    RichText::new("Good Health Only")
+                                    &mut self.no_conflict_only,
+                                    RichText::new("No Allocation Conflict")
                                         .size(14.0)
                                         .color(p.text_primary),
                                 )
@@ -1272,7 +1272,7 @@ impl eframe::App for FileRescueApp {
                                     ui.add_sized(
                                         [100.0, 20.0],
                                         egui::Label::new(
-                                            RichText::new("Health")
+                                            RichText::new("Allocation")
                                                 .size(13.5)
                                                 .strong()
                                                 .color(p.text_secondary),
@@ -1378,7 +1378,12 @@ impl eframe::App for FileRescueApp {
                                                         health_bg,
                                                         health_fg,
                                                     );
-                                                });
+                                                }).response.on_hover_text(format!(
+                                                    "Mapped clusters: {} free, {} allocated, {} unknown\nLogical bytes: {} sparse, {} uninitialized, {} missing\nOriginal content unverified",
+                                                    item.allocation.clusters.free, item.allocation.clusters.reused,
+                                                    item.allocation.clusters.unknown, item.allocation.sparse_bytes,
+                                                    item.allocation.uninitialized_bytes, item.allocation.missing_bytes,
+                                                ));
 
                                                 ui.add(
                                                     egui::Label::new(
@@ -1589,8 +1594,24 @@ mod worker_tests {
         app.poll_worker();
         assert!(!app.recovering && app.rx.is_none());
         assert!(matches!(app.status_banner, Some((BannerKind::Cancelled, ref message)) if message.starts_with("Recovery cancelled")));
-        assert_eq!(app.recovery_issues.iter().map(String::as_str).collect::<Vec<_>>(),
+        assert_eq!(app.recovery_details.iter().map(String::as_str).collect::<Vec<_>>(),
             ["Failed · first.bin — reason 0", "Failed · second.bin — reason 1"]);
+    }
+}
+
+fn digest_hex(digest: &[u8; 32]) -> String {
+    use std::fmt::Write as _;
+    let mut text = String::with_capacity(64);
+    for byte in digest {
+        write!(text, "{byte:02x}").unwrap();
+    }
+    text
+}
+
+fn observation_age(time: std::time::SystemTime) -> String {
+    match time.elapsed() {
+        Ok(age) => format!("{} ago", format_duration(age.as_secs_f32())),
+        Err(_) => "at scan time".into(),
     }
 }
 

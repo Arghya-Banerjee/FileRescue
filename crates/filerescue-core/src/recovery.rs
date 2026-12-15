@@ -7,12 +7,18 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use windows::Win32::Foundation::NTSTATUS;
+use windows::Win32::Security::Cryptography::{
+    BCryptCreateHash, BCryptDestroyHash, BCryptFinishHash, BCryptHashData, BCRYPT_HASH_HANDLE,
+    BCRYPT_SHA256_ALG_HANDLE,
+};
+
 use crate::destination::{
     create_directory, is_device_name, occupied, Destination, StagedFile, MAX_PATH_UNITS,
     STAGE_PREFIX,
 };
 use crate::io::{volume_device, volume_guid, RawReader};
-use crate::ntfs::DataSource;
+use crate::ntfs::{mapped_clusters, DataSource};
 use crate::{check_cancel, DeletedFile, RescueError, Result};
 
 /// Cumulative progress emitted at item boundaries and after successful staged chunks.
@@ -70,11 +76,29 @@ pub struct RecoveryOutcome {
 /// Outcome of one planned item. Published paths are relative to the destination root.
 #[derive(Debug, Clone)]
 pub enum RecoveryStatus {
-    Complete { path: PathBuf, bytes: u64 },
-    Partial { path: PathBuf, bytes: u64, reason: String },
+    Complete { path: PathBuf, bytes: u64, sha256: Option<[u8; 32]> },
+    Partial { path: PathBuf, bytes: u64, reason: String, sha256: [u8; 32] },
     Failed { reason: String },
     Skipped { reason: String },
     Cancelled,
+}
+
+/// Result of comparing a complete file's digest with an independently known original.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContentVerification {
+    Match,
+    Mismatch,
+    Unavailable,
+}
+
+impl RecoveryStatus {
+    pub fn verify_original_sha256(&self, expected: &[u8; 32]) -> ContentVerification {
+        match self {
+            Self::Complete { sha256: Some(actual), .. } if actual == expected => ContentVerification::Match,
+            Self::Complete { sha256: Some(_), .. } => ContentVerification::Mismatch,
+            _ => ContentVerification::Unavailable,
+        }
+    }
 }
 
 const PARTIAL_PREFIX: &str = ".filerescue-partial-";
@@ -168,6 +192,7 @@ impl OutputPlan {
 
         for (index, item) in items {
             let output = item.data.validate_export(reader.total_size()).and_then(|()| {
+                check_scan_allocation(reader, item)?;
                 let size = if item.is_dir { 0 } else { item.data.logical_size() };
                 if size > destination.max_file_size {
                     return Err(RescueError::InvalidDestination(
@@ -235,21 +260,28 @@ impl OutputPlan {
             let status = if !started || check_cancel(cancel).is_err() {
                 RecoveryStatus::Cancelled
             } else {
-                if entry.output.is_ok() && self.destination.existing_root().is_none() {
+                let output = entry.output.and_then(|(output, renamed)| {
+                    if let Output::File { .. } = &output {
+                        refresh_live_allocation(reader, item, cancel)?;
+                    }
+                    check_cancel(cancel)?;
+                    Ok((output, renamed))
+                });
+                if output.is_ok() && self.destination.existing_root().is_none() {
                     self.destination.create_missing()?;
                 }
-                let result = entry.output.and_then(|(output, renamed)| {
+                let result = output.and_then(|(output, renamed)| {
                     let root = self.destination.root();
                     let status = match output {
                         Output::Directory(id) => {
                             ensure_parent(root, &self.dirs, &mut opened, Some(id))?;
                             summary.recovered_dirs += 1;
-                            RecoveryStatus::Complete { path: relative_path(&self.dirs, &self.dirs[id]), bytes: 0 }
+                            RecoveryStatus::Complete { path: relative_path(&self.dirs, &self.dirs[id]), bytes: 0, sha256: None }
                         }
                         Output::File { complete, partial } => {
                             let parent = ensure_parent(root, &self.dirs, &mut opened, complete.parent)?;
                             let status = stage_and_publish(parent, &self.dirs, &complete, partial.as_ref(), cancel,
-                                |out| write_recovered_file(reader, item, out, cancel, &mut progress, &mut on_progress))?;
+                                |out, hash| write_recovered_file(reader, item, out, hash, cancel, &mut progress, &mut on_progress))?;
                             if let RecoveryStatus::Complete { bytes, .. } = &status {
                                 summary.recovered_files += 1;
                                 summary.total_bytes_written += *bytes;
@@ -265,7 +297,7 @@ impl OutputPlan {
                 match result {
                     Ok(status) => status,
                     Err(RescueError::Cancelled) => RecoveryStatus::Cancelled,
-                    Err(error @ RescueError::UnsupportedStream(_)) => RecoveryStatus::Skipped {
+                    Err(error @ (RescueError::UnsupportedStream(_) | RescueError::AllocationBlocked(_))) => RecoveryStatus::Skipped {
                         reason: error.to_string(),
                     },
                     Err(error) => RecoveryStatus::Failed { reason: error.to_string() },
@@ -279,7 +311,6 @@ impl OutputPlan {
                     summary.failed_items.push((item.path.clone(), reason.clone()));
                 }
                 RecoveryStatus::Cancelled => summary.cancelled = true,
-                _ => {}
             }
             summary.outcomes.push(RecoveryOutcome { item_id: item.id, source_path: item.path.clone(), status });
             if started {
@@ -294,6 +325,46 @@ impl OutputPlan {
         summary.bytes_committed = progress.bytes_committed;
         Ok(summary)
     }
+}
+
+fn check_scan_allocation(reader: &dyn RawReader, item: &DeletedFile) -> Result<()> {
+    for range in &item.allocation.mapped_ranges {
+        if range.clusters.reused != 0 {
+            return Err(RescueError::AllocationBlocked(format!(
+                "the scan found {} allocated clusters in stream bytes {:?}", range.clusters.reused, range.logical
+            )));
+        }
+    }
+    if reader.live_volume_device().is_none() {
+        if let Some(range) = item.allocation.mapped_ranges.iter().find(|range| range.clusters.unknown != 0) {
+            return Err(RescueError::AllocationBlocked(format!(
+                "the image bitmap did not cover {} mapped clusters in stream bytes {:?}", range.clusters.unknown, range.logical
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn refresh_live_allocation(reader: &dyn RawReader, item: &DeletedFile, cancel: &AtomicBool) -> Result<()> {
+    if reader.live_volume_device().is_none() {
+        return Ok(());
+    }
+    let DataSource::NonResident(map) = &item.data else { return Ok(()) };
+    for extent in map.extents() {
+        let Some(range) = mapped_clusters(extent, item.cluster_size) else { continue };
+        check_cancel(cancel)?;
+        let observed = reader.live_allocation(range.clone(), cancel).map_err(|error| match error {
+            RescueError::Cancelled => error,
+            _ => RescueError::AllocationBlocked(format!("live bitmap query for LCN {range:?} failed ({error})")),
+        })?;
+        if observed.free != range.end - range.start || observed.reused != 0 || observed.unknown != 0 {
+            return Err(RescueError::AllocationBlocked(format!(
+                "live LCN {range:?} contains {} allocated and {} unknown clusters for stream bytes {:?}",
+                observed.reused, observed.unknown, extent.logical,
+            )));
+        }
+    }
+    Ok(())
 }
 
 struct Entry {
@@ -451,6 +522,45 @@ fn ensure_parent<'a>(
     Ok(parent.map_or(root, |id| &opened[&id]))
 }
 
+struct OutputHash(BCRYPT_HASH_HANDLE);
+
+impl OutputHash {
+    fn new() -> Result<Self> {
+        let mut hash = BCRYPT_HASH_HANDLE::default();
+        // Windows 10 and later provide a SHA-256 algorithm pseudo-handle.
+        check_hash_status(unsafe {
+            BCryptCreateHash(BCRYPT_SHA256_ALG_HANDLE, &mut hash, None, None, 0)
+        })?;
+        Ok(Self(hash))
+    }
+
+    fn update(&mut self, bytes: &[u8]) -> Result<()> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        check_hash_status(unsafe { BCryptHashData(self.0, bytes, 0) })
+    }
+
+    fn finish(self) -> Result<[u8; 32]> {
+        let mut digest = [0; 32];
+        check_hash_status(unsafe { BCryptFinishHash(self.0, &mut digest, 0) })?;
+        Ok(digest)
+    }
+}
+
+fn check_hash_status(status: NTSTATUS) -> Result<()> {
+    if status.0 < 0 {
+        return Err(io::Error::other(format!("SHA-256 failed (NTSTATUS {:08X})", status.0 as u32)).into());
+    }
+    Ok(())
+}
+
+impl Drop for OutputHash {
+    fn drop(&mut self) {
+        let _ = unsafe { BCryptDestroyHash(self.0) };
+    }
+}
+
 enum Transfer {
     Complete(u64),
     SourceError { bytes: u64, error: RescueError },
@@ -462,11 +572,12 @@ fn stage_and_publish(
     complete: &PlannedName,
     partial: Option<&PlannedName>,
     cancel: &AtomicBool,
-    write: impl FnOnce(&mut File) -> Result<Transfer>,
+    write: impl FnOnce(&mut File, &mut OutputHash) -> Result<Transfer>,
 ) -> Result<RecoveryStatus> {
     check_cancel(cancel)?;
     let mut staging = StagedFile::create(parent)?;
-    let transfer = write(&mut staging.file);
+    let mut hash = OutputHash::new()?;
+    let transfer = write(&mut staging.file, &mut hash);
     if cancel.load(Ordering::Relaxed) {
         return Ok(RecoveryStatus::Cancelled);
     }
@@ -482,13 +593,15 @@ fn stage_and_publish(
         return Ok(RecoveryStatus::Cancelled);
     }
     finalization?;
+    let sha256 = hash.finish()?;
+    check_cancel(cancel)?;
     staging.publish(OsStr::new(&name.name)).map_err(|error| {
         RescueError::InvalidDestination(format!("Cannot publish planned output {:?}: {error}", name.name))
     })?;
     let path = relative_path(dirs, name);
     Ok(match reason {
-        Some(reason) => RecoveryStatus::Partial { path, bytes, reason },
-        None => RecoveryStatus::Complete { path, bytes },
+        Some(reason) => RecoveryStatus::Partial { path, bytes, reason, sha256 },
+        None => RecoveryStatus::Complete { path, bytes, sha256: Some(sha256) },
     })
 }
 
@@ -496,6 +609,7 @@ fn write_recovered_file(
     reader: &dyn RawReader,
     item: &DeletedFile,
     out: &mut impl Write,
+    hash: &mut OutputHash,
     cancel: &AtomicBool,
     progress: &mut RecoveryProgress,
     on_progress: &mut impl FnMut(RecoveryProgress),
@@ -504,6 +618,7 @@ fn write_recovered_file(
         DataSource::Empty => Ok(Transfer::Complete(0)),
         DataSource::Resident(bytes) => {
             write_chunk(out, bytes, cancel, progress)?;
+            hash.update(bytes)?;
             on_progress(progress.clone());
             Ok(Transfer::Complete(bytes.len() as u64))
         }
@@ -521,6 +636,7 @@ fn write_recovered_file(
                     Err(error) => return Ok(Transfer::SourceError { bytes: offset, error }),
                 }
                 write_chunk(out, &buf[..to_read], cancel, progress)?;
+                hash.update(&buf[..to_read])?;
                 offset += to_read as u64;
                 on_progress(progress.clone());
             }
@@ -669,14 +785,14 @@ mod tests {
         let cancel = AtomicBool::new(false);
 
         const ERROR_DISK_FULL: i32 = 112;
-        let disk_full = stage_and_publish(destination.root(), &[], &complete, Some(&partial), &cancel, |out| {
+        let disk_full = stage_and_publish(destination.root(), &[], &complete, Some(&partial), &cancel, |out, _hash| {
             out.write_all(b"prefix")?;
             Err(io::Error::from_raw_os_error(ERROR_DISK_FULL).into())
         }).unwrap_err();
         assert!(matches!(disk_full, RescueError::Io(error) if error.raw_os_error() == Some(ERROR_DISK_FULL)));
         assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 0);
 
-        let invalid_length = stage_and_publish(destination.root(), &[], &complete, None, &cancel, |out| {
+        let invalid_length = stage_and_publish(destination.root(), &[], &complete, None, &cancel, |out, _hash| {
             out.write_all(b"prefix")?;
             Ok(Transfer::Complete(7))
         }).unwrap_err();

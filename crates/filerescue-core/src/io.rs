@@ -3,13 +3,16 @@
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+use std::ops::Range;
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
+use std::time::SystemTime;
 use std::sync::Mutex;
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_CALL_NOT_IMPLEMENTED, ERROR_INVALID_FUNCTION,
-    ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, HANDLE, INVALID_HANDLE_VALUE,
+    ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, ERROR_NOT_SUPPORTED, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FileIdInfo, GetDiskFreeSpaceExW, GetDriveTypeW, GetFileInformationByHandleEx, GetLogicalDrives,
@@ -20,13 +23,14 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::Win32::System::Ioctl::{
     PropertyStandardQuery, StorageAccessAlignmentProperty, StorageDeviceSeekPenaltyProperty,
-    DEVICE_SEEK_PENALTY_DESCRIPTOR, DISK_GEOMETRY, FSCTL_ALLOW_EXTENDED_DASD_IO,
+    StorageDeviceTrimProperty, DISK_GEOMETRY, FSCTL_ALLOW_EXTENDED_DASD_IO, FSCTL_GET_VOLUME_BITMAP,
     GET_LENGTH_INFORMATION, IOCTL_DISK_GET_DRIVE_GEOMETRY, IOCTL_DISK_GET_LENGTH_INFO,
-    IOCTL_STORAGE_QUERY_PROPERTY, STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR, STORAGE_PROPERTY_QUERY,
+    IOCTL_STORAGE_QUERY_PROPERTY, STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR, STORAGE_PROPERTY_ID, STORAGE_PROPERTY_QUERY,
 };
 use windows::Win32::System::IO::DeviceIoControl;
 
-use crate::{RescueError, Result};
+use crate::ntfs::count_allocated;
+use crate::{check_cancel, ClusterAllocation, RescueError, Result};
 
 /// Drive classification returned by Windows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,8 +71,36 @@ pub struct DriveInfo {
     pub free_bytes: u64,
     /// Windows drive type.
     pub kind: DriveKind,
-    /// Whether the drive reports no seek penalty (typical of SSDs where TRIM applies).
-    pub is_ssd_trim: Option<bool>,
+    /// Storage properties reported by the device during drive enumeration.
+    pub storage: StorageCapabilities,
+}
+
+/// Independent storage property observations for a live volume.
+#[derive(Debug, Clone, Copy)]
+pub struct StorageCapabilities {
+    /// Windows reports whether the device incurs a seek penalty.
+    pub seek_penalty: Option<bool>,
+    /// The device reports whether TRIM is enabled. This is a device-wide observation.
+    pub trim_enabled: Option<bool>,
+    pub observed_at: SystemTime,
+}
+
+impl StorageCapabilities {
+    pub fn seek_label(self) -> &'static str {
+        match self.seek_penalty {
+            Some(true) => "Seek penalty reported",
+            Some(false) => "No seek penalty reported",
+            None => "Seek penalty unknown",
+        }
+    }
+
+    pub fn trim_label(self) -> &'static str {
+        match self.trim_enabled {
+            Some(true) => "Device TRIM enabled",
+            Some(false) => "Device TRIM disabled",
+            None => "Device TRIM unknown",
+        }
+    }
 }
 
 /// Abstraction over a raw block device or disk image file.
@@ -85,6 +117,13 @@ pub trait RawReader: Send + Sync {
     /// Offline image and in-memory readers have no live volume device.
     fn live_volume_device(&self) -> Option<&str> {
         None
+    }
+
+    /// Refresh a live allocation range. Live reader adapters can forward the underlying query.
+    /// The default implementation reports all requested clusters as unknown.
+    fn live_allocation(&self, clusters: Range<u64>, cancel: &AtomicBool) -> Result<ClusterAllocation> {
+        check_cancel(cancel)?;
+        Ok(ClusterAllocation { unknown: clusters.end - clusters.start, ..Default::default() })
     }
 
     /// Total readable size in bytes, if known.
@@ -157,7 +196,8 @@ pub fn list_drives() -> Vec<DriveInfo> {
             )
         };
 
-        let is_ssd_trim = probe_ssd_no_seek_penalty(letter);
+        let handle = open_raw_volume_handle(letter).ok().map(HandleGuard);
+        let storage = storage_capabilities(handle.as_ref().map(|guard| guard.0));
 
         drives.push(DriveInfo {
             letter,
@@ -166,7 +206,7 @@ pub fn list_drives() -> Vec<DriveInfo> {
             total_bytes,
             free_bytes: total_free,
             kind,
-            is_ssd_trim,
+            storage,
         });
     }
 
@@ -240,36 +280,61 @@ fn open_volume_handle(path: &str) -> Result<HANDLE> {
     }
 }
 
-fn probe_ssd_no_seek_penalty(letter: char) -> Option<bool> {
-    let handle = open_raw_volume_handle(letter).ok()?;
-    let _guard = HandleGuard(handle);
+fn storage_capabilities(handle: Option<HANDLE>) -> StorageCapabilities {
+    StorageCapabilities {
+        seek_penalty: handle.and_then(|handle| query_storage_flag(handle, StorageDeviceSeekPenaltyProperty)),
+        trim_enabled: handle.and_then(|handle| query_storage_flag(handle, StorageDeviceTrimProperty)),
+        observed_at: SystemTime::now(),
+    }
+}
 
+// Both descriptors have two ULONG header fields followed by a BOOLEAN.
+fn storage_flag(response: &[u8]) -> Option<bool> {
+    let version = u32::from_le_bytes(response.get(..4)?.try_into().ok()?) as usize;
+    let size = u32::from_le_bytes(response.get(4..8)?.try_into().ok()?) as usize;
+    if version < 9 || size < version || size > response.len() {
+        return None;
+    }
+    match response[8] {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    }
+}
+
+fn query_storage_flag(handle: HANDLE, property: STORAGE_PROPERTY_ID) -> Option<bool> {
     let query = STORAGE_PROPERTY_QUERY {
-        PropertyId: StorageDeviceSeekPenaltyProperty,
+        PropertyId: property,
         QueryType: PropertyStandardQuery,
         AdditionalParameters: [0],
     };
-    let mut desc = DEVICE_SEEK_PENALTY_DESCRIPTOR::default();
-    let mut returned = 0u32;
-
-    let ok = unsafe {
+    let mut response = [0u8; 12];
+    let mut returned = 0;
+    unsafe {
         DeviceIoControl(
             handle,
             IOCTL_STORAGE_QUERY_PROPERTY,
             Some((&query as *const STORAGE_PROPERTY_QUERY).cast()),
             std::mem::size_of::<STORAGE_PROPERTY_QUERY>() as u32,
-            Some((&mut desc as *mut DEVICE_SEEK_PENALTY_DESCRIPTOR).cast()),
-            std::mem::size_of::<DEVICE_SEEK_PENALTY_DESCRIPTOR>() as u32,
+            Some(response.as_mut_ptr().cast()),
+            response.len() as u32,
             Some(&mut returned),
             None,
         )
-    };
+    }.ok()?;
+    storage_flag(response.get(..returned as usize)?)
+}
 
-    if ok.is_ok() && returned as usize >= std::mem::size_of::<DEVICE_SEEK_PENALTY_DESCRIPTOR>() {
-        Some(!desc.IncursSeekPenalty)
-    } else {
-        None
+// Windows can round the starting LCN down and return a partial page with ERROR_MORE_DATA.
+fn bitmap_page(response: &[u8], requested: Range<u64>) -> Option<(u64, u64)> {
+    let start = u64::try_from(i64::from_le_bytes(response.get(..8)?.try_into().ok()?)).ok()?;
+    let total = u64::try_from(i64::from_le_bytes(response.get(8..16)?.try_into().ok()?)).ok()?;
+    let bits = response.get(16..)?;
+    let end = start.checked_add(total.min(bits.len() as u64 * 8))?.min(requested.end);
+    if requested.start < start || end <= requested.start {
+        return None;
     }
+    Some((end, count_allocated(bits, requested.start - start..end - start)))
 }
 
 struct HandleGuard(HANDLE);
@@ -354,6 +419,11 @@ impl VolumeReader {
             return Err(RescueError::SourceChanged("the volume device changed while opening".into()));
         }
         Self::from_handle(guard, device)
+    }
+
+    pub fn storage_capabilities(&self) -> StorageCapabilities {
+        let handle = self.handle.lock().ok();
+        storage_capabilities(handle.as_ref().map(|guard| guard.0))
     }
 
     fn from_handle(guard: HandleGuard, device: String) -> Result<Self> {
@@ -522,6 +592,51 @@ impl RawReader for VolumeReader {
         Some(&self.device)
     }
 
+    fn live_allocation(&self, clusters: Range<u64>, cancel: &AtomicBool) -> Result<ClusterAllocation> {
+        let mut response = vec![0u8; 16 + 64 * 1024];
+        let mut allocation = ClusterAllocation::default();
+        let mut start = clusters.start;
+        while start < clusters.end {
+            check_cancel(cancel)?;
+            let input = i64::try_from(start)
+                .map_err(|_| io::Error::other("Volume bitmap cluster is outside the LCN range"))?;
+            let mut returned = 0;
+            {
+                let handle = self.handle.lock()
+                    .map_err(|_| io::Error::other("Volume handle lock poisoned"))?;
+                let result = unsafe {
+                    DeviceIoControl(
+                        handle.0,
+                        FSCTL_GET_VOLUME_BITMAP,
+                        Some((&input as *const i64).cast()),
+                        std::mem::size_of::<i64>() as u32,
+                        Some(response.as_mut_ptr().cast()),
+                        response.len() as u32,
+                        Some(&mut returned),
+                        None,
+                    )
+                };
+                if let Err(error) = result {
+                    let error = native_io_error(error);
+                    if error.raw_os_error() != Some(ERROR_MORE_DATA.0 as i32) {
+                        return Err(error.into());
+                    }
+                }
+            }
+            check_cancel(cancel)?;
+            let Some((next, reused)) = response.get(..returned as usize)
+                .and_then(|page| bitmap_page(page, start..clusters.end))
+            else {
+                allocation.unknown = clusters.end - start;
+                break;
+            };
+            allocation.free += next - start - reused;
+            allocation.reused += reused;
+            start = next;
+        }
+        Ok(allocation)
+    }
+
     fn total_size(&self) -> Option<u64> {
         Some(self.geometry.length)
     }
@@ -660,5 +775,45 @@ mod tests {
     fn fr003_preserves_win32_error_codes() {
         let error = windows::core::Error::from_hresult(ERROR_ACCESS_DENIED.to_hresult());
         assert_eq!(native_io_error(error).raw_os_error(), Some(5));
+    }
+}
+
+#[cfg(test)]
+mod allocation_tests {
+    use super::*;
+
+    #[test]
+    fn fr008_seek_and_trim_states_are_independent() {
+        let descriptor = |flag| [12, 0, 0, 0, 12, 0, 0, 0, flag, 0, 0, 0];
+        let observed_at = SystemTime::now();
+        let ssd = StorageCapabilities {
+            seek_penalty: storage_flag(&descriptor(0)),
+            trim_enabled: storage_flag(&descriptor(1)),
+            observed_at,
+        };
+        let hdd = StorageCapabilities {
+            seek_penalty: storage_flag(&descriptor(1)),
+            trim_enabled: storage_flag(&descriptor(0)),
+            observed_at,
+        };
+        let unknown = StorageCapabilities {
+            trim_enabled: storage_flag(&descriptor(0)[..8]),
+            ..ssd
+        };
+        assert_eq!((ssd.seek_label(), ssd.trim_label()), ("No seek penalty reported", "Device TRIM enabled"));
+        assert_eq!((hdd.seek_label(), hdd.trim_label()), ("Seek penalty reported", "Device TRIM disabled"));
+        assert_eq!((unknown.seek_label(), unknown.trim_label()), ("No seek penalty reported", "Device TRIM unknown"));
+        assert_eq!(storage_flag(&descriptor(2)), None);
+    }
+
+    #[test]
+    fn fr008_live_bitmap_pages_check_rounded_start_and_returned_coverage() {
+        let mut page = 16_i64.to_le_bytes().to_vec();
+        page.extend_from_slice(&11_i64.to_le_bytes());
+        page.extend_from_slice(&[0b1000_0111, 0b1111_1101]);
+        assert_eq!(bitmap_page(&page, 19..32), Some((27, 3)));
+        assert_eq!(bitmap_page(&page[..17], 19..32), Some((24, 1)));
+        assert_eq!(bitmap_page(&page, 15..20), None);
+        assert_eq!(bitmap_page(&page, 27..30), None);
     }
 }

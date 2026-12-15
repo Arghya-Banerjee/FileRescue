@@ -3,9 +3,10 @@
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::SystemTime;
 
 use crate::io::{read_source, valid_sector_size, RawReader};
-use crate::{check_cancel, DeletedFile, RecoveryHealth, RescueError, Result};
+use crate::{check_cancel, AllocationEvidence, ClusterAllocation, DeletedFile, MappedAllocation, RecoveryHealth, RescueError, Result};
 
 const ATTR_STANDARD_INFO: u32 = 0x10;
 const ATTR_ATTRIBUTE_LIST: u32 = 0x20;
@@ -326,6 +327,8 @@ pub enum ScanStage {
 /// Result of scanning an NTFS volume.
 #[derive(Debug)]
 pub struct ScanResult {
+    /// Time the scan started acquiring allocation evidence.
+    pub allocation_observed_at: SystemTime,
     pub boot: NtfsBootSector,
     pub deleted_items: Vec<DeletedFile>,
     /// FILE records rejected after signature recognition.
@@ -411,6 +414,7 @@ where
     let total_records = mft_total_bytes / record_bytes;
 
     // The allocation bitmap is optional. Record 6 must fit inside the MFT stream.
+    let allocation_observed_at = SystemTime::now();
     let bitmap = if total_records > 6 {
         on_progress(ScanProgress {
             stage: ScanStage::ReadingBitmap, records_scanned: 0, total_records, deleted_found: 0,
@@ -546,10 +550,10 @@ where
         }
 
         let size_bytes = rec.data.logical_size();
-        let health = assess_health(&rec.data, boot.cluster_size, &bitmap, cancel);
-        if check_cancel(cancel).is_err() {
-            break;
-        }
+        let (health, allocation) = match assess_allocation(&rec.data, boot.cluster_size, &bitmap, cancel) {
+            Ok(observation) => observation,
+            Err(_) => break,
+        };
 
         deleted_items.push(DeletedFile {
             id,
@@ -560,12 +564,14 @@ where
             parent_id: rec.parent_id,
             modified_filetime: rec.modified_filetime,
             health,
+            allocation,
             cluster_size: boot.cluster_size,
             data: rec.data,
         });
     }
 
     Ok(ScanResult {
+        allocation_observed_at,
         boot,
         deleted_items,
         rejected_records,
@@ -634,7 +640,11 @@ fn load_bitmap(
                 check_cancel(cancel)?;
                 let start = buf.len();
                 buf.resize((start + BITMAP_CHUNK_BYTES).min(max_bytes as usize), 0);
-                map.read_exact_at_cancellable(reader, start as u64, &mut buf[start..], cancel)?;
+                if map.read_exact_at_cancellable(reader, start as u64, &mut buf[start..], cancel).is_err() {
+                    check_cancel(cancel)?;
+                    buf.truncate(start);
+                    break;
+                }
             }
             check_cancel(cancel)?;
             Ok(buf)
@@ -643,55 +653,79 @@ fn load_bitmap(
     }
 }
 
-fn assess_health(data: &DataSource, cluster_size: u32, bitmap: &[u8], cancel: &AtomicBool) -> RecoveryHealth {
-    match data {
-        DataSource::Resident(_) | DataSource::Empty => RecoveryHealth::Good,
-        DataSource::Unsupported { .. } => RecoveryHealth::Unknown,
-        DataSource::NonResident(map) => {
-            if map.logical_size() == 0 {
-                return RecoveryHealth::Good;
-            }
-            if bitmap.is_empty() || map.validate_export(None).is_err() {
-                return RecoveryHealth::Unknown;
-            }
-            let mut total_clusters = 0u64;
-            let mut allocated_clusters = 0u64;
-            let cluster_size = u64::from(cluster_size);
+pub(crate) fn mapped_clusters(extent: &StreamExtent, cluster_size: u32) -> Option<Range<u64>> {
+    let ExtentSource::Mapped { disk_offset } = extent.source else { return None };
+    let cluster_size = u64::from(cluster_size);
+    let start = disk_offset / cluster_size;
+    let end = (disk_offset + (extent.logical.end - extent.logical.start)).div_ceil(cluster_size);
+    Some(start..end)
+}
 
-            for extent in map.extents() {
-                if check_cancel(cancel).is_err() {
-                    return RecoveryHealth::Unknown;
-                }
-                let ExtentSource::Mapped { disk_offset } = extent.source else { continue };
-                let start_lcn = disk_offset / cluster_size;
-                let cluster_count = (extent.logical.end - extent.logical.start).div_ceil(cluster_size);
-                // Sample mapped clusters to bound work on large files.
-                let step = (cluster_count / 4096).max(1);
-                let mut idx = 0;
-                while idx < cluster_count {
-                    let lcn = start_lcn + idx;
-                    let byte_idx = lcn / 8;
-                    if byte_idx < bitmap.len() as u64 {
-                        total_clusters += 1;
-                        if (bitmap[byte_idx as usize] & (1 << (lcn % 8))) != 0 {
-                            allocated_clusters += 1;
-                        }
+/// Count set bits over a half-open interval already bounded to the available bytes.
+pub(crate) fn count_allocated(bitmap: &[u8], range: Range<u64>) -> u64 {
+    let first_full = range.start.div_ceil(8);
+    let past_full = range.end / 8;
+    let count_edges = |bits: Range<u64>| {
+        bits.filter(|&bit| bitmap[(bit / 8) as usize] & (1 << (bit % 8)) != 0).count() as u64
+    };
+    if first_full >= past_full {
+        return count_edges(range);
+    }
+
+    let full = &bitmap[first_full as usize..past_full as usize];
+    let words = full.chunks_exact(8);
+    let tail: u64 = words.remainder().iter().map(|byte| u64::from(byte.count_ones())).sum();
+    let middle: u64 = words.map(|word| u64::from(u64::from_le_bytes(word.try_into().unwrap()).count_ones())).sum();
+    count_edges(range.start..first_full * 8) + middle + tail + count_edges(past_full * 8..range.end)
+}
+
+fn assess_allocation(
+    data: &DataSource, cluster_size: u32, bitmap: &[u8], cancel: &AtomicBool,
+) -> Result<(RecoveryHealth, AllocationEvidence)> {
+    let mut evidence = AllocationEvidence::default();
+    if let DataSource::NonResident(map) = data {
+        for extent in map.extents() {
+            check_cancel(cancel)?;
+            let length = extent.logical.end - extent.logical.start;
+            match extent.source {
+                ExtentSource::Sparse => evidence.sparse_bytes += length,
+                ExtentSource::Uninitialized => evidence.uninitialized_bytes += length,
+                ExtentSource::Missing => evidence.missing_bytes += length,
+                ExtentSource::Mapped { .. } => {
+                    let range = mapped_clusters(extent, cluster_size).unwrap();
+                    let observed_end = range.end.min(bitmap.len() as u64 * 8).max(range.start);
+                    let mut clusters = ClusterAllocation { unknown: range.end - observed_end, ..Default::default() };
+                    let mut start = range.start;
+                    while start < observed_end {
+                        check_cancel(cancel)?;
+                        let end = (start + 512 * 1024).min(observed_end);
+                        let allocated = count_allocated(bitmap, start..end);
+                        clusters.reused += allocated;
+                        clusters.free += end - start - allocated;
+                        start = end;
                     }
-                    idx += step;
+                    evidence.clusters.reused += clusters.reused;
+                    evidence.clusters.free += clusters.free;
+                    evidence.clusters.unknown += clusters.unknown;
+                    evidence.mapped_ranges.push(MappedAllocation { logical: extent.logical.clone(), clusters });
                 }
-            }
-
-            if total_clusters == 0 {
-                RecoveryHealth::Unknown
-            } else if allocated_clusters == 0 {
-                RecoveryHealth::Good
-            } else if allocated_clusters < total_clusters {
-                RecoveryHealth::PartiallyOverwritten
-            } else {
-                RecoveryHealth::Overwritten
             }
         }
     }
+
+    let clusters = evidence.clusters;
+    let health = if clusters.reused != 0 {
+        if clusters.free == 0 && clusters.unknown == 0 && evidence.missing_bytes == 0 {
+            RecoveryHealth::Overwritten
+        } else {
+            RecoveryHealth::PartiallyOverwritten
+        }
+    } else if clusters.unknown != 0 || evidence.missing_bytes != 0 || matches!(data, DataSource::Unsupported { .. }) {
+        RecoveryHealth::Unknown
+    } else {
+        RecoveryHealth::Good
+    };
+    Ok((health, evidence))
 }
 
 fn read_recycle_info_original_path(reader: &dyn RawReader, data: &DataSource) -> Option<String> {
