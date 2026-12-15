@@ -6,8 +6,9 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use filerescue_core::{
-    is_same_drive, list_drives, recover_items, scan_ntfs, validate_output_dir, DataSource, DeletedFile, ExtentSource,
-    ImageFileReader, RawReader, RecoveryHealth, RecoverySummary, RescueError, Result, ScanResult,
+    is_same_drive, list_drives, recover_items, recover_items_with_mode, scan_ntfs, validate_output_dir,
+    DataSource, DeletedFile, ExtentSource, ImageFileReader, RawReader, RecoveryHealth, RecoveryMode,
+    RecoveryStatus, RescueError, Result, ScanResult,
     ScanSession, ScanSource, StreamExtent, VolumeReader,
 };
 
@@ -162,6 +163,8 @@ fn test_ntfs_scan_and_selective_recovery() {
     assert_eq!(summary.recovered_files, 2);
     assert_eq!(summary.recovered_dirs, 0);
     assert_eq!(summary.total_bytes_written, (NOTES.len() + PHOTO_SIZE) as u64);
+    assert!(matches!(&summary.outcomes[0].status, RecoveryStatus::Complete { path, bytes }
+        if path.as_path() == Path::new(r"Photos\Vacation\notes.txt") && *bytes == NOTES.len() as u64));
     assert!(summary.failed_items.is_empty());
     assert!(!summary.cancelled);
 
@@ -636,6 +639,8 @@ fn assert_unsupported(image: &[u8], id: usize, reason: &str) {
         &reader, &[entry], scratch.path(), false, &AtomicBool::new(false), |_| {},
     ).unwrap();
     assert_eq!(summary.recovered_files + summary.recovered_dirs, 0);
+    assert!(matches!(&summary.outcomes[0].status, RecoveryStatus::Skipped { reason: detail }
+        if detail.contains(reason)));
     assert_eq!(summary.failed_items.len(), 1);
     assert!(summary.failed_items[0].1.contains(reason), "{:?}", summary.failed_items);
     assert_eq!(fs::read_dir(scratch.path()).unwrap().count(), 0);
@@ -839,30 +844,113 @@ fn fr005_plan_keeps_the_selection_root_and_names_after_review() {
     assert!(!destination.join(r"Photos\Vacation\big_photo.bin").exists());
 }
 
-// These tests specify the safe behavior for later roadmap items.
+const FIRST_CHUNK: usize = 1024 * 1024;
+const SECOND_CHUNK_OFFSET: usize = LARGE_OFFSET + FIRST_CHUNK;
+
 #[test]
-#[ignore = "FR-006: a source read failure leaves the unfinished file at its final path"]
-fn pending_interrupted_export_keeps_final_path_absent() {
+fn fr006_source_failure_cleans_staging() {
     let image = large_file_image();
     let scan = scan(&MemoryReader::new(&image));
     let scratch = ScratchDir::new();
     let mut reader = MemoryReader::new(&image);
-    let fault_offset = LARGE_OFFSET + 1024 * 1024;
-    reader.unreadable = Some(fault_offset..fault_offset + SECTOR_SIZE);
+    reader.unreadable = Some(SECOND_CHUNK_OFFSET..SECOND_CHUNK_OFFSET + SECTOR_SIZE);
 
-    let outcome = recover_items(
+    let summary = recover_items(
         &reader,
         &[candidate(&scan, PHOTO_ID)],
         scratch.path(),
         false,
         &AtomicBool::new(false),
         |_| {},
-    );
-    assert_rejected_export(outcome, &scratch.path().join(LARGE_NAME));
+    ).unwrap();
+    assert_eq!(summary.recovered_files, 0);
+    assert_eq!(summary.total_bytes_written, 0);
+    assert!(matches!(&summary.outcomes[0].status, RecoveryStatus::Failed { reason }
+        if reason.contains("Unreadable stream data at byte 1048576")));
+    assert_eq!(fs::read_dir(scratch.path()).unwrap().count(), 0);
 }
 
 #[test]
-#[ignore = "FR-007: the baseline checks cancellation only between files"]
+fn fr006_salvage_publishes_only_the_readable_prefix() {
+    let image = large_file_image();
+    let result = scan(&MemoryReader::new(&image));
+    let scratch = ScratchDir::new();
+    let original = scratch.path().join(".filerescue-partial-large.bin.partial");
+    fs::write(&original, b"existing salvage").unwrap();
+    let mut reader = MemoryReader::new(&image);
+    reader.unreadable = Some(SECOND_CHUNK_OFFSET..SECOND_CHUNK_OFFSET + SECTOR_SIZE);
+
+    let summary = recover_items_with_mode(
+        &reader, &[candidate(&result, PHOTO_ID)], scratch.path(), false,
+        RecoveryMode::SalvageReadablePrefix, &AtomicBool::new(false), |_| {},
+    ).unwrap();
+    let RecoveryStatus::Partial { path, bytes, reason } = &summary.outcomes[0].status else {
+        panic!("expected partial output: {:?}", summary.outcomes);
+    };
+    assert_eq!(path.as_path(), Path::new(".filerescue-partial-large (1).bin.partial"));
+    assert_eq!(*bytes, FIRST_CHUNK as u64);
+    assert!(reason.contains("Unreadable stream data at byte 1048576"), "{reason}");
+    assert_eq!(fs::read(scratch.path().join(path)).unwrap().as_slice(), &image[LARGE_OFFSET..SECOND_CHUNK_OFFSET]);
+    assert_eq!(fs::read(original).unwrap(), b"existing salvage");
+    assert_eq!(fs::read_dir(scratch.path()).unwrap().count(), 2);
+    assert!(!scratch.path().join(LARGE_NAME).exists());
+    assert_eq!(summary.recovered_files, 0);
+    assert_eq!(summary.total_bytes_written, 0);
+}
+
+#[test]
+fn fr006_process_exit_leaves_only_a_staging_name() {
+    const CHILD_OUTPUT: &str = "FILERESCUE_FR006_INTERRUPT_OUTPUT";
+    if let Some(output) = std::env::var_os(CHILD_OUTPUT) {
+        let image = large_file_image();
+        let result = scan(&MemoryReader::new(&image));
+        let mut reader = MemoryReader::new(&image);
+        let interrupt = |offset| {
+            if offset == SECOND_CHUNK_OFFSET as u64 {
+                std::process::exit(86);
+            }
+        };
+        reader.before_read = Some(&interrupt);
+        let summary = recover_items(&reader, &[candidate(&result, PHOTO_ID)], Path::new(&output),
+            false, &AtomicBool::new(false), |_| {}).unwrap();
+        panic!("expected interruption during recovery: {summary:?}");
+    }
+
+    let scratch = ScratchDir::new();
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "fr006_process_exit_leaves_only_a_staging_name"])
+        .env(CHILD_OUTPUT, scratch.path())
+        .output().unwrap();
+    assert_eq!(child.status.code(), Some(86), "{}\n{}",
+        String::from_utf8_lossy(&child.stdout), String::from_utf8_lossy(&child.stderr));
+    let entries: Vec<_> = fs::read_dir(scratch.path()).unwrap().map(|entry| entry.unwrap()).collect();
+    assert_eq!(entries.len(), 1);
+    assert!(entries[0].file_name().to_string_lossy().starts_with(".filerescue-stage-"));
+    assert_eq!(entries[0].metadata().unwrap().len(), FIRST_CHUNK as u64);
+    assert!(!scratch.path().join(LARGE_NAME).exists());
+}
+
+#[test]
+fn fr006_cancellation_prevents_publish_and_marks_remaining_items() {
+    let image = large_file_image();
+    let result = scan(&MemoryReader::new(&image));
+    let scratch = ScratchDir::new();
+    let cancel = AtomicBool::new(false);
+    let mut reader = MemoryReader::new(&image);
+    reader.cancel_after_read = Some(&cancel);
+    let item = candidate(&result, PHOTO_ID);
+
+    let summary = recover_items(&reader, &[item, item], scratch.path(), false, &cancel, |_| {}).unwrap();
+    assert!(cancel.load(Ordering::Relaxed));
+    assert!(summary.cancelled);
+    assert_eq!(summary.outcomes.len(), 2);
+    assert!(summary.outcomes.iter().all(|outcome| matches!(&outcome.status, RecoveryStatus::Cancelled)));
+    assert_eq!(summary.recovered_files, 0);
+    assert_eq!(fs::read_dir(scratch.path()).unwrap().count(), 0);
+}
+
+#[test]
+#[ignore = "FR-007: cancellation is checked before publication but does not stop the next chunk read"]
 fn pending_cancel_during_only_file_stops_before_publish() {
     let image = large_file_image();
     let scan = scan(&MemoryReader::new(&image));
@@ -870,6 +958,11 @@ fn pending_cancel_during_only_file_stops_before_publish() {
     let cancel = AtomicBool::new(false);
     let mut reader = MemoryReader::new(&image);
     reader.cancel_after_read = Some(&cancel);
+    let check_cancel = |offset| {
+        assert!(offset < SECOND_CHUNK_OFFSET as u64 || !cancel.load(Ordering::Relaxed),
+            "started reading another chunk after cancellation");
+    };
+    reader.before_read = Some(&check_cancel);
 
     let summary = recover_items(
         &reader,
@@ -885,12 +978,4 @@ fn pending_cancel_during_only_file_stops_before_publish() {
     assert!(summary.cancelled, "cancellation was ignored during the only file");
     assert_eq!(summary.recovered_files, 0);
     assert!(!scratch.path().join(LARGE_NAME).exists());
-}
-
-fn assert_rejected_export(outcome: Result<RecoverySummary>, final_path: &Path) {
-    if let Ok(summary) = outcome {
-        assert_eq!(summary.recovered_files, 0, "unsafe file was reported recovered");
-        assert!(!summary.failed_items.is_empty(), "export failed without an explanation");
-    }
-    assert!(!final_path.exists(), "a failed export left a file at its final path");
 }

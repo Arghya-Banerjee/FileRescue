@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::destination::{
-    create_directory, create_file, is_device_name, occupied, Destination, MAX_PATH_UNITS,
+    create_directory, is_device_name, occupied, Destination, StagedFile, MAX_PATH_UNITS,
+    STAGE_PREFIX,
 };
 use crate::io::{volume_device, volume_guid, RawReader};
 use crate::ntfs::DataSource;
@@ -28,12 +29,44 @@ pub struct RecoveryProgress {
 pub struct RecoverySummary {
     pub recovered_files: usize,
     pub recovered_dirs: usize,
+    /// Legacy error list for failed and unsupported items. Use `outcomes` for individual statuses.
     pub failed_items: Vec<(String, String)>,
     /// Original item path and the relative output path for successful renames.
     pub renamed_items: Vec<(String, PathBuf)>,
+    /// Bytes published as complete files.
     pub total_bytes_written: u64,
     pub cancelled: bool,
+    /// One result per planned item, in plan order.
+    pub outcomes: Vec<RecoveryOutcome>,
 }
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RecoveryMode {
+    #[default]
+    CompleteOnly,
+    /// Keep the contiguous, fully transferred prefix after a source read error.
+    SalvageReadablePrefix,
+}
+
+#[derive(Debug, Clone)]
+pub struct RecoveryOutcome {
+    pub item_id: u64,
+    pub source_path: String,
+    pub status: RecoveryStatus,
+}
+
+/// Outcome of one planned item. Published paths are relative to the destination root.
+#[derive(Debug, Clone)]
+pub enum RecoveryStatus {
+    Complete { path: PathBuf, bytes: u64 },
+    Partial { path: PathBuf, bytes: u64, reason: String },
+    Failed { reason: String },
+    Skipped { reason: String },
+    Cancelled,
+}
+
+const PARTIAL_PREFIX: &str = ".filerescue-partial-";
+const PARTIAL_SUFFIX: &str = ".partial";
 
 /// Check whether an output resolves to the given live volume. For a decisive
 /// result that reports resolution errors, use [`validate_output_dir`].
@@ -74,7 +107,22 @@ pub fn recover_items<F>(
 where
     F: FnMut(RecoveryProgress),
 {
-    let plan = OutputPlan::new(reader, items.iter().copied().enumerate(), dest_dir, preserve_structure)?;
+    recover_items_with_mode(reader, items, dest_dir, preserve_structure, RecoveryMode::CompleteOnly,
+        cancel, on_progress)
+}
+
+/// Recover items with an explicit output policy. Same-volume approval still requires a session plan.
+pub fn recover_items_with_mode(
+    reader: &dyn RawReader,
+    items: &[&DeletedFile],
+    dest_dir: &Path,
+    preserve_structure: bool,
+    mode: RecoveryMode,
+    cancel: &AtomicBool,
+    on_progress: impl FnMut(RecoveryProgress),
+) -> Result<RecoverySummary> {
+    let plan = OutputPlan::new(reader, items.iter().copied().enumerate(), dest_dir,
+        preserve_structure, mode)?;
     plan.recover(reader, |index| items[index], false, cancel, on_progress)
 }
 
@@ -92,6 +140,7 @@ impl OutputPlan {
         items: impl Iterator<Item = (usize, &'a DeletedFile)>,
         dest_dir: &Path,
         preserve_structure: bool,
+        mode: RecoveryMode,
     ) -> Result<Self> {
         let destination = Destination::open(dest_dir)?;
         let same_volume = reader.live_volume_device()
@@ -116,7 +165,7 @@ impl OutputPlan {
                 let total = bytes.checked_add(size).ok_or_else(|| {
                     RescueError::InvalidDestination("The recovery size exceeds the supported limit.".into())
                 })?;
-                let (output, renamed) = planner.plan(item, preserve_structure)?;
+                let (output, renamed) = planner.plan(item, preserve_structure, mode)?;
                 bytes = total;
                 Ok((output, renamed))
             });
@@ -161,53 +210,62 @@ impl OutputPlan {
         let mut opened = HashMap::new();
         let total_items = self.entries.len();
         for (index, entry) in self.entries.into_iter().enumerate() {
-            if cancel.load(Ordering::Relaxed) {
-                summary.cancelled = true;
-                break;
-            }
             let item = item_at(entry.index);
-            on_progress(RecoveryProgress {
-                current_index: index + 1,
-                total_items,
-                current_name: item.name.clone(),
-                bytes_written: summary.total_bytes_written,
-            });
-            if cancel.load(Ordering::Relaxed) {
-                summary.cancelled = true;
-                break;
+            if !cancel.load(Ordering::Relaxed) {
+                on_progress(RecoveryProgress {
+                    current_index: index + 1,
+                    total_items,
+                    current_name: item.name.clone(),
+                    bytes_written: summary.total_bytes_written,
+                });
             }
 
-            if entry.output.is_ok() && self.destination.existing_root().is_none() {
-                self.destination.create_missing()?;
-            }
-            let result = entry.output.and_then(|(output, renamed)| {
-                let root = self.destination.root();
-                match output {
-                    Output::Directory(id) => {
-                        ensure_parent(root, &self.dirs, &mut opened, Some(id))?;
-                        summary.recovered_dirs += 1;
-                    }
-                    Output::File(name) => {
-                        let parent = ensure_parent(root, &self.dirs, &mut opened, name.parent)?;
-                        let file = create_file(parent, OsStr::new(&name.name)).map_err(|e| {
-                            RescueError::InvalidDestination(format!(
-                                "Cannot reserve planned output {:?}: {e}", name.name,
-                            ))
-                        })?;
-                        let written = write_recovered_file(reader, item, file)?;
-                        summary.recovered_files += 1;
-                        summary.total_bytes_written += written;
-                    }
+            let status = if summary.cancelled || cancel.load(Ordering::Relaxed) {
+                RecoveryStatus::Cancelled
+            } else {
+                if entry.output.is_ok() && self.destination.existing_root().is_none() {
+                    self.destination.create_missing()?;
                 }
-                if let Some(relative) = renamed {
-                    summary.renamed_items.push((item.path.clone(), relative));
+                let result = entry.output.and_then(|(output, renamed)| {
+                    let root = self.destination.root();
+                    let status = match output {
+                        Output::Directory(id) => {
+                            ensure_parent(root, &self.dirs, &mut opened, Some(id))?;
+                            summary.recovered_dirs += 1;
+                            RecoveryStatus::Complete { path: relative_path(&self.dirs, &self.dirs[id]), bytes: 0 }
+                        }
+                        Output::File { complete, partial } => {
+                            let parent = ensure_parent(root, &self.dirs, &mut opened, complete.parent)?;
+                            let status = stage_and_publish(parent, &self.dirs, &complete, partial.as_ref(), cancel,
+                                |out| write_recovered_file(reader, item, out))?;
+                            if let RecoveryStatus::Complete { bytes, .. } = &status {
+                                summary.recovered_files += 1;
+                                summary.total_bytes_written += *bytes;
+                            }
+                            status
+                        }
+                    };
+                    if let (RecoveryStatus::Complete { .. }, Some(relative)) = (&status, renamed) {
+                        summary.renamed_items.push((item.path.clone(), relative));
+                    }
+                    Ok(status)
+                });
+                match result {
+                    Ok(status) => status,
+                    Err(error @ RescueError::UnsupportedStream(_)) => RecoveryStatus::Skipped {
+                        reason: error.to_string(),
+                    },
+                    Err(error) => RecoveryStatus::Failed { reason: error.to_string() },
                 }
-                Ok(())
-            });
-
-            if let Err(error) = result {
-                summary.failed_items.push((item.path.clone(), error.to_string()));
+            };
+            match &status {
+                RecoveryStatus::Failed { reason } | RecoveryStatus::Skipped { reason } => {
+                    summary.failed_items.push((item.path.clone(), reason.clone()));
+                }
+                RecoveryStatus::Cancelled => summary.cancelled = true,
+                _ => {}
             }
+            summary.outcomes.push(RecoveryOutcome { item_id: item.id, source_path: item.path.clone(), status });
         }
         Ok(summary)
     }
@@ -227,7 +285,7 @@ struct PlannedName {
 
 enum Output {
     Directory(usize),
-    File(PlannedName),
+    File { complete: PlannedName, partial: Option<PlannedName> },
 }
 
 struct NamePlanner<'a> {
@@ -238,7 +296,7 @@ struct NamePlanner<'a> {
 }
 
 impl NamePlanner<'_> {
-    fn plan(&mut self, item: &DeletedFile, preserve: bool) -> Result<(Output, Option<PathBuf>)> {
+    fn plan(&mut self, item: &DeletedFile, preserve: bool, mode: RecoveryMode) -> Result<(Output, Option<PathBuf>)> {
         let parts = output_components(item, preserve);
         let (leaf, parents) = parts.split_last().unwrap();
         let mut parent = None;
@@ -254,14 +312,18 @@ impl NamePlanner<'_> {
             };
             Output::Directory(id)
         } else {
-            Output::File(self.reserve(parent, leaf)?)
+            let complete = self.reserve(parent, leaf, false)?;
+            let partial = (mode == RecoveryMode::SalvageReadablePrefix
+                && matches!(&item.data, DataSource::NonResident(_)))
+                .then(|| self.reserve(parent, leaf, true)).transpose()?;
+            Output::File { complete, partial }
         };
         let name = match &output {
             Output::Directory(id) => &self.dirs[*id],
-            Output::File(name) => name,
+            Output::File { complete, .. } => complete,
         };
         let renamed = (name.name != *leaf || self.has_renamed_parent(name.parent, parents))
-            .then(|| self.relative_path(name));
+            .then(|| relative_path(&self.dirs, name));
         Ok((output, renamed))
     }
 
@@ -275,21 +337,23 @@ impl NamePlanner<'_> {
     }
 
     fn add_dir(&mut self, parent: Option<usize>, leaf: &str) -> Result<usize> {
-        let name = self.reserve(parent, leaf)?;
+        let name = self.reserve(parent, leaf, false)?;
         let id = self.dirs.len();
         self.dirs.push(name);
         Ok(id)
     }
 
-    fn reserve(&mut self, parent: Option<usize>, leaf: &str) -> Result<PlannedName> {
+    fn reserve(&mut self, parent: Option<usize>, leaf: &str, partial: bool) -> Result<PlannedName> {
         let sanitized = sanitize_component(leaf);
         let parent_units = parent.map_or(self.destination.path_units, |id| self.dirs[id].path_units);
-        let limit = self.destination.max_component.min(MAX_PATH_UNITS.saturating_sub(parent_units + 1));
+        let (prefix, suffix) = if partial { (PARTIAL_PREFIX, PARTIAL_SUFFIX) } else { ("", "") };
+        let limit = self.destination.max_component.min(MAX_PATH_UNITS.saturating_sub(parent_units + 1))
+            .saturating_sub(prefix.len() + suffix.len());
         if limit == 0 {
             return Err(RescueError::InvalidDestination("The planned output path is too long.".into()));
         }
         for counter in 0..=9999 {
-            let name = numbered_name(&sanitized, counter, limit);
+            let name = format!("{prefix}{}{suffix}", numbered_name(&sanitized, counter, limit));
             let key = (parent, name.to_uppercase());
             if self.used.contains(&key) {
                 continue;
@@ -321,16 +385,17 @@ impl NamePlanner<'_> {
         false
     }
 
-    fn relative_path(&self, name: &PlannedName) -> PathBuf {
-        let mut components = vec![name.name.as_str()];
-        let mut parent = name.parent;
-        while let Some(id) = parent {
-            let dir = &self.dirs[id];
-            components.push(&dir.name);
-            parent = dir.parent;
-        }
-        components.into_iter().rev().collect()
+}
+
+fn relative_path(dirs: &[PlannedName], name: &PlannedName) -> PathBuf {
+    let mut components = vec![name.name.as_str()];
+    let mut parent = name.parent;
+    while let Some(id) = parent {
+        let dir = &dirs[id];
+        components.push(&dir.name);
+        parent = dir.parent;
     }
+    components.into_iter().rev().collect()
 }
 
 fn ensure_parent<'a>(
@@ -361,12 +426,51 @@ fn ensure_parent<'a>(
     Ok(parent.map_or(root, |id| &opened[&id]))
 }
 
-fn write_recovered_file(reader: &dyn RawReader, item: &DeletedFile, mut out: File) -> Result<u64> {
+enum Transfer {
+    Complete(u64),
+    SourceError { bytes: u64, error: RescueError },
+}
+
+fn stage_and_publish(
+    parent: &File,
+    dirs: &[PlannedName],
+    complete: &PlannedName,
+    partial: Option<&PlannedName>,
+    cancel: &AtomicBool,
+    write: impl FnOnce(&mut File) -> Result<Transfer>,
+) -> Result<RecoveryStatus> {
+    let mut staging = StagedFile::create(parent)?;
+    let transfer = write(&mut staging.file);
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(RecoveryStatus::Cancelled);
+    }
+    let (name, bytes, reason) = match transfer? {
+        Transfer::Complete(bytes) => (complete, bytes, None),
+        Transfer::SourceError { bytes, error } => match partial {
+            Some(name) if bytes != 0 => (name, bytes, Some(error.to_string())),
+            _ => return Err(error),
+        },
+    };
+    staging.finalize(bytes)?;
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(RecoveryStatus::Cancelled);
+    }
+    staging.publish(OsStr::new(&name.name)).map_err(|error| {
+        RescueError::InvalidDestination(format!("Cannot publish planned output {:?}: {error}", name.name))
+    })?;
+    let path = relative_path(dirs, name);
+    Ok(match reason {
+        Some(reason) => RecoveryStatus::Partial { path, bytes, reason },
+        None => RecoveryStatus::Complete { path, bytes },
+    })
+}
+
+fn write_recovered_file(reader: &dyn RawReader, item: &DeletedFile, out: &mut impl Write) -> Result<Transfer> {
     match &item.data {
-        DataSource::Empty => Ok(0),
+        DataSource::Empty => Ok(Transfer::Complete(0)),
         DataSource::Resident(bytes) => {
             out.write_all(bytes)?;
-            Ok(bytes.len() as u64)
+            Ok(Transfer::Complete(bytes.len() as u64))
         }
         DataSource::NonResident(map) => {
             const CHUNK_SIZE: usize = 1024 * 1024;
@@ -375,11 +479,13 @@ fn write_recovered_file(reader: &dyn RawReader, item: &DeletedFile, mut out: Fil
             let size = map.logical_size();
             while offset < size {
                 let to_read = (size - offset).min(CHUNK_SIZE as u64) as usize;
-                map.read_exact_at(reader, offset, &mut buf[..to_read])?;
+                if let Err(error) = map.read_exact_at(reader, offset, &mut buf[..to_read]) {
+                    return Ok(Transfer::SourceError { bytes: offset, error });
+                }
                 out.write_all(&buf[..to_read])?;
                 offset += to_read as u64;
             }
-            Ok(size)
+            Ok(Transfer::Complete(size))
         }
         DataSource::Unsupported { reason, .. } => Err(RescueError::UnsupportedStream(*reason)),
     }
@@ -413,7 +519,11 @@ fn sanitize_component(name: &str) -> String {
     let cleaned = cleaned.trim_end_matches([' ', '.']);
     if cleaned.is_empty() {
         "recovered_item".into()
-    } else if is_device_name(cleaned) {
+    } else if is_device_name(cleaned)
+        || [STAGE_PREFIX, PARTIAL_PREFIX].iter().any(|prefix| {
+            cleaned.get(..prefix.len()).is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+        })
+    {
         format!("_{cleaned}")
     } else {
         cleaned.to_owned()
@@ -452,4 +562,39 @@ fn truncate_utf16(value: &str, limit: usize) -> &str {
         }
     }
     value
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn fr006_disk_full_and_invalid_length_never_publish() {
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let scratch = std::env::temp_dir().join(format!("filerescue-fr006-{}-{stamp}", std::process::id()));
+        std::fs::create_dir(&scratch).unwrap();
+        let destination = Destination::open(&scratch).unwrap();
+        let complete = PlannedName { parent: None, name: "full.bin".into(), path_units: 0 };
+        let partial = PlannedName { parent: None, name: "full.partial".into(), path_units: 0 };
+        let cancel = AtomicBool::new(false);
+
+        const ERROR_DISK_FULL: i32 = 112;
+        let disk_full = stage_and_publish(destination.root(), &[], &complete, Some(&partial), &cancel, |out| {
+            out.write_all(b"prefix")?;
+            Err(io::Error::from_raw_os_error(ERROR_DISK_FULL).into())
+        }).unwrap_err();
+        assert!(matches!(disk_full, RescueError::Io(error) if error.raw_os_error() == Some(ERROR_DISK_FULL)));
+        assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 0);
+
+        let invalid_length = stage_and_publish(destination.root(), &[], &complete, None, &cancel, |out| {
+            out.write_all(b"prefix")?;
+            Ok(Transfer::Complete(7))
+        }).unwrap_err();
+        assert!(invalid_length.to_string().contains("differs from the expected output length"));
+        assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 0);
+        drop(destination);
+        std::fs::remove_dir(scratch).unwrap();
+    }
 }

@@ -11,8 +11,8 @@ use std::time::Instant;
 
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
 use filerescue_core::{
-    list_drives, DeletedFile, DriveInfo, RecoveryHealth,
-    RecoveryProgress, RecoverySummary, RescueError, ScanProgress, ScanSession, ScanSource,
+    list_drives, DeletedFile, DriveInfo, RecoveryHealth, RecoveryMode,
+    RecoveryProgress, RecoveryStatus, RecoverySummary, RescueError, ScanProgress, ScanSession, ScanSource,
     SessionRecoveryPlan,
 };
 use theme::{
@@ -105,6 +105,7 @@ struct FileRescueApp {
     selected_source: Option<ScanSource>,
     output_dir: Option<PathBuf>,
     preserve_structure: bool,
+    salvage_readable_prefix: bool,
 
     // Scan state
     scanning: bool,
@@ -145,6 +146,7 @@ impl FileRescueApp {
             selected_source,
             output_dir: None,
             preserve_structure: true,
+            salvage_readable_prefix: false,
             scanning: false,
             scan_progress: None,
             session: None,
@@ -270,11 +272,16 @@ impl FileRescueApp {
 
         let selected_ids = self.selected_ids.clone();
         let preserve_structure = self.preserve_structure;
+        let mode = if self.salvage_readable_prefix {
+            RecoveryMode::SalvageReadablePrefix
+        } else {
+            RecoveryMode::CompleteOnly
+        };
         let total_bytes = session.items().iter()
             .filter(|item| selected_ids.contains(&item.id))
             .fold(0u64, |sum, item| sum.saturating_add(item.size_bytes));
         self.run_recovery(ctx, total_bytes, false, move || {
-            session.plan_recovery(&selected_ids, &dest_dir, preserve_structure)
+            session.plan_recovery_with_mode(&selected_ids, &dest_dir, preserve_structure, mode)
         });
     }
 
@@ -371,21 +378,38 @@ impl FileRescueApp {
                     self.recovering = false;
                     self.recovery_started_at = None;
                     finished = true;
-                    let mut msg = format!(
-                        "Recovered {} file(s) and {} folder(s) ({}){}",
-                        summary.recovered_files,
-                        summary.recovered_dirs,
-                        format_bytes(summary.total_bytes_written),
-                        if summary.failed_items.is_empty() {
-                            String::new()
-                        } else {
-                            format!(" — {} failed", summary.failed_items.len())
+                    let (mut partial, mut failed, mut skipped, mut cancelled) = (0, 0, 0, 0);
+                    let mut first_issue = None;
+                    for outcome in &summary.outcomes {
+                        match &outcome.status {
+                            RecoveryStatus::Complete { .. } => {}
+                            RecoveryStatus::Partial { path, bytes, reason } => {
+                                partial += 1;
+                                first_issue.get_or_insert_with(|| {
+                                    format!("{} saved as {} ({}) — {reason}", outcome.source_path,
+                                        path.display(), format_bytes(*bytes))
+                                });
+                            }
+                            RecoveryStatus::Failed { reason } | RecoveryStatus::Skipped { reason } => {
+                                if matches!(&outcome.status, RecoveryStatus::Failed { .. }) {
+                                    failed += 1;
+                                } else {
+                                    skipped += 1;
+                                }
+                                first_issue.get_or_insert_with(|| format!("{} — {reason}", outcome.source_path));
+                            }
+                            RecoveryStatus::Cancelled => cancelled += 1,
                         }
-                    );
-                    if let Some((path, error)) = summary.failed_items.first() {
-                        msg.push_str(&format!("\n{path} — {error}"));
                     }
-                    let has_err = !summary.failed_items.is_empty();
+                    let mut msg = format!(
+                        "Recovered {} file(s) and {} folder(s) ({}) · {partial} partial · {failed} failed · {skipped} skipped · {cancelled} cancelled",
+                        summary.recovered_files, summary.recovered_dirs, format_bytes(summary.total_bytes_written),
+                    );
+                    if let Some(detail) = first_issue {
+                        msg.push('\n');
+                        msg.push_str(&detail);
+                    }
+                    let has_err = failed + skipped + partial != 0;
                     self.last_summary = Some(summary);
                     self.status_banner = Some((has_err, msg));
                 }
@@ -827,6 +851,9 @@ impl eframe::App for FileRescueApp {
                         .size(14.0)
                         .color(p.text_primary),
                 );
+                ui.add_enabled(!busy, egui::Checkbox::new(
+                    &mut self.salvage_readable_prefix, "Keep readable prefixes as .partial files",
+                )).on_hover_text("If a source read fails, save the fully copied prefix as a separate partial file.");
             });
 
         // Bottom Acrylic Action Bar
