@@ -54,9 +54,7 @@ impl OpenedSource {
                     )));
                 }
                 let mut current_boot = [0; 512];
-                reader
-                    .read_exact_at(0, &mut current_boot)
-                    .map_err(source_unavailable)?;
+                reader.read_exact_at(0, &mut current_boot)?;
                 current_boot == **boot_sector
             }
             Self::Image { path, identity, .. } => {

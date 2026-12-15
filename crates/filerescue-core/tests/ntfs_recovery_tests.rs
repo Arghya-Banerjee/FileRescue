@@ -6,16 +6,17 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use filerescue_core::{
-    is_same_drive, list_drives, recover_items, scan_ntfs, validate_output_dir, DeletedFile,
+    is_same_drive, list_drives, recover_items, scan_ntfs, validate_output_dir, DataSource, DeletedFile, ExtentSource,
     ImageFileReader, RawReader, RecoveryHealth, RecoverySummary, RescueError, Result, ScanResult,
-    ScanSession, ScanSource,
+    ScanSession, ScanSource, StreamExtent, VolumeReader,
 };
 
 use support::{
-    baseline_image, large_file_image, photo_payload, short_mapping_image, torn_record_image,
+    baseline_image, data_attribute_offset, large_file_image, photo_payload, record_offset,
+    short_mapping_image, sparse_photo_image, torn_record_image,
     MemoryReader, ScratchDir, CLUSTER_SIZE, LARGE_NAME, LARGE_OFFSET, NOTES, NOTES_ID, NOTES_NAME,
     PHOTO_FIRST_OFFSET, PHOTO_ID, PHOTO_NAME, PHOTO_SECOND_OFFSET, PHOTO_SIZE, RECYCLED_PATH,
-    SECTOR_SIZE,
+    RECORD_SIZE, SECTOR_SIZE,
 };
 
 const SOURCE_ROOT: &str = r"D:\";
@@ -213,41 +214,413 @@ fn replace_image(image_path: &Path, previous: &Path) {
     fs::write(image_path, image).unwrap();
 }
 
-// These tests specify the safe behavior for later roadmap items.
 #[test]
-#[ignore = "FR-004: the baseline fills missing mappings with zeros"]
-fn pending_short_mapping_is_not_exported_as_complete() {
-    let image = short_mapping_image();
-    let reader = MemoryReader::new(&image);
-    let scan = scan(&reader);
-    assert_eq!(candidate(&scan, NOTES_ID).name, NOTES_NAME);
-
-    if let Some(photo) = scan.deleted_items.iter().find(|item| item.id == PHOTO_ID as u64) {
-        let scratch = ScratchDir::new();
-        let outcome = recover_items(
-            &reader,
-            &[photo],
-            scratch.path(),
-            false,
-            &AtomicBool::new(false),
-            |_| {},
-        );
-        assert_rejected_export(outcome, &scratch.path().join(PHOTO_NAME));
+fn fr003_rejects_bad_boot_geometry_before_reading_mft() {
+    let invalid_fields: &[(usize, &[u8])] = &[
+        (11, &[0, 1]),      // 256-byte sector
+        (13, &[3]),         // Non-power-of-two sectors per cluster
+        (40, &[0xff; 8]),  // Volume length overflow
+        (48, &[0xff; 8]),  // MFT offset overflow
+        (64, &[0x80]),      // Signed exponent -128
+        (64, &[127]),       // Oversized positive record encoding
+        (64, &[0xff]),      // Record smaller than a fixup stride
+    ];
+    for &(offset, value) in invalid_fields {
+        let mut image = baseline_image();
+        image[offset..offset + value.len()].copy_from_slice(value);
+        let mut reader = MemoryReader::new(&image);
+        reader.unreadable = Some(SECTOR_SIZE..image.len());
+        let err = scan_ntfs(&reader, SOURCE_ROOT, &AtomicBool::new(false), |_| {
+            panic!("MFT scan started with invalid boot geometry")
+        }).unwrap_err();
+        assert!(matches!(err, RescueError::InvalidFilesystem(_)), "boot byte {offset}: {err}");
     }
 }
 
 #[test]
-#[ignore = "FR-004: the baseline accepts a mismatched update sequence"]
-fn pending_torn_record_is_not_trusted() {
-    let image = torn_record_image();
-    let scan = scan(&MemoryReader::new(&image));
-    assert_eq!(candidate(&scan, PHOTO_ID).name, PHOTO_NAME);
-    assert!(
-        scan.deleted_items.iter().all(|item| item.id != NOTES_ID as u64),
-        "record 26 has a torn sector trailer and should not be reported as a normal candidate"
-    );
+fn fr003_accepts_4k_image_sectors_and_large_cluster_encoding() {
+    let mut image = baseline_image();
+    image[11..13].copy_from_slice(&4096_u16.to_le_bytes());
+    image[13] = 1;
+    let sectors = image.len() as u64 / 4096;
+    image[40..48].copy_from_slice(&sectors.to_le_bytes());
+    let result = scan(&MemoryReader::new(&image));
+    assert_eq!(result.boot.bytes_per_sector, 4096);
+    assert_eq!(candidate(&result, NOTES_ID).name, NOTES_NAME);
+
+    image[11..13].copy_from_slice(&512_u16.to_le_bytes());
+    image[13] = (-8_i8) as u8; // 256 sectors per cluster
+    image[40..48].copy_from_slice(&2048_u64.to_le_bytes());
+    let boot = filerescue_core::NtfsBootSector::parse(&image).unwrap();
+    assert_eq!(boot.cluster_size, 128 * 1024);
 }
 
+#[test]
+fn fr003_rejects_truncated_images_and_reports_failed_read_ranges() {
+    let scratch = ScratchDir::new();
+    let path = scratch.path().join("truncated.img");
+    let mut image = baseline_image();
+    image.pop();
+    fs::write(&path, &image).unwrap();
+    let reader = ImageFileReader::open(path).unwrap();
+    let err = scan_ntfs(&reader, SOURCE_ROOT, &AtomicBool::new(false), |_| {}).unwrap_err();
+    assert!(matches!(err, RescueError::InvalidFilesystem(message) if message.contains("source contains")));
+
+    let last = image.len() as u64 - 1;
+    let mut tail = [0; 2];
+    reader.read_exact_at(last, &mut tail[..1]).unwrap();
+    assert_eq!(tail[0], *image.last().unwrap());
+    let err = reader.read_exact_at(last, &mut tail).unwrap_err();
+    assert!(matches!(err, RescueError::ReadRange { offset, length: 2, source }
+        if offset == last && source.kind() == std::io::ErrorKind::UnexpectedEof));
+
+    let image = baseline_image();
+    let mut reader = MemoryReader::new(&image);
+    let mft_offset = 4 * CLUSTER_SIZE;
+    reader.unreadable = Some(mft_offset..mft_offset + SECTOR_SIZE);
+    let err = scan_ntfs(&reader, SOURCE_ROOT, &AtomicBool::new(false), |_| {}).unwrap_err();
+    assert!(matches!(err, RescueError::ReadRange { offset, length: 1024, source }
+        if offset == mft_offset as u64 && source.kind() == std::io::ErrorKind::Other));
+}
+
+#[test]
+fn fr003_checks_mft_size_vcn_and_physical_volume_bounds() {
+    // The fixture's first MFT attribute is a resident filename followed by nonresident data.
+    let mft_start = 4 * CLUSTER_SIZE;
+    let first_attr = mft_start + 56;
+    let baseline = baseline_image();
+    let name_size = u32::from_le_bytes(baseline[first_attr + 4..first_attr + 8].try_into().unwrap());
+    let data_attr = first_attr + name_size as usize;
+    for (offset, value) in [
+        (data_attr + 16, 1),                             // Base stream starts after VCN zero
+        (data_attr + 24, u64::MAX),                      // Last VCN arithmetic overflow
+        (data_attr + 48, 9 * CLUSTER_SIZE as u64),       // MFT stream exceeds its mapped bytes
+        (data_attr + 48, 8 * CLUSTER_SIZE as u64 - 1),   // Partial MFT record
+        (40, 11 * (CLUSTER_SIZE / SECTOR_SIZE) as u64), // MFT run crosses the declared volume
+    ] {
+        let mut image = baseline.clone();
+        image[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+        let err = scan_ntfs(&MemoryReader::new(&image), SOURCE_ROOT, &AtomicBool::new(false), |_| {
+            panic!("MFT scan started with invalid metadata")
+        }).unwrap_err();
+        assert!(matches!(err, RescueError::InvalidFilesystem(_)), "metadata byte {offset}: {err}");
+    }
+
+    // Backing bytes exist for the photo, but its second run starts past the declared NTFS end.
+    let mut image = baseline;
+    image[40..48].copy_from_slice(&(40 * (CLUSTER_SIZE / SECTOR_SIZE) as u64).to_le_bytes());
+    let result = scan(&MemoryReader::new(&image));
+    assert_eq!(candidate(&result, NOTES_ID).name, NOTES_NAME);
+    assert!(result.deleted_items.iter().all(|item| item.id != PHOTO_ID as u64));
+}
+
+#[test]
+fn fr003_rejects_invalid_run_arithmetic() {
+    use filerescue_core::ntfs::{parse_data_runs, read_from_runs};
+    use filerescue_core::DataRun;
+
+    assert!(parse_data_runs(&[0x11, 1, 0xff, 0]).is_err()); // Negative physical LCN
+    let mut overflow = vec![0x81, 1];
+    overflow.extend_from_slice(&i64::MAX.to_le_bytes());
+    overflow.extend_from_slice(&[0x11, 1, 1, 0]);
+    assert!(parse_data_runs(&overflow).is_err());
+
+    let image = baseline_image();
+    let reader = MemoryReader::new(&image);
+    let run = DataRun { lcn: Some(u64::MAX), cluster_count: 1 };
+    let sparse = DataRun { lcn: None, cluster_count: u64::MAX };
+    let mut out = [0; 2];
+    assert!(read_from_runs(&reader, CLUSTER_SIZE as u32, &[run], 0, &mut out).is_err());
+    assert!(read_from_runs(&reader, CLUSTER_SIZE as u32, &[sparse], 0, &mut out).is_err());
+    assert!(read_from_runs(&reader, CLUSTER_SIZE as u32, &[], u64::MAX, &mut out).is_err());
+}
+
+#[test]
+#[ignore = "requires Administrator and a disposable mounted NTFS volume"]
+fn fr003_live_volume_tail() {
+    let drive = std::env::var("FILERESCUE_TEST_DRIVE").expect("set FILERESCUE_TEST_DRIVE");
+    assert!(drive.len() == 1 && drive.as_bytes()[0].is_ascii_alphabetic());
+    let expected_sector: u32 = std::env::var("FILERESCUE_TEST_LOGICAL_SECTOR")
+        .expect("set FILERESCUE_TEST_LOGICAL_SECTOR").parse().unwrap();
+    let reader = VolumeReader::open(drive.chars().next().unwrap().to_ascii_uppercase()).unwrap();
+    let sector = reader.sector_size();
+    assert_eq!(sector, expected_sector);
+    let length = reader.total_size().unwrap();
+    let mut boot = [0; 512];
+    reader.read_exact_at(0, &mut boot).unwrap();
+    let boot = filerescue_core::NtfsBootSector::parse(&boot).unwrap();
+    assert_eq!(u32::from(boot.bytes_per_sector), sector);
+
+    let mut aligned = vec![0; 2 * sector as usize];
+    let tail_start = length - aligned.len() as u64;
+    reader.read_exact_at(tail_start, &mut aligned).unwrap();
+    let mut unaligned = vec![0; aligned.len() - 3];
+    reader.read_exact_at(tail_start + 3, &mut unaligned).unwrap();
+    assert_eq!(unaligned.as_slice(), &aligned[3..]);
+
+    let mut last = [0; 1];
+    reader.read_exact_at(length - 1, &mut last).unwrap();
+    assert_eq!(Some(&last[0]), aligned.last());
+    let err = reader.read_exact_at(length, &mut last).unwrap_err();
+    assert!(matches!(err, RescueError::ReadRange { offset, length: 1, source }
+        if offset == length && source.kind() == std::io::ErrorKind::UnexpectedEof));
+    println!("Volume {drive}: {length} bytes, {sector}-byte logical sectors");
+}
+
+#[test]
+fn fr004_short_mapping_is_not_exported_as_complete() {
+    let image = short_mapping_image();
+    let reader = MemoryReader::new(&image);
+    let scan = scan(&reader);
+    assert_eq!(candidate(&scan, NOTES_ID).name, NOTES_NAME);
+    let photo = candidate(&scan, PHOTO_ID);
+    assert_eq!(photo.health, RecoveryHealth::Unknown);
+    let DataSource::NonResident(map) = &photo.data else { panic!("missing nonresident map") };
+    assert_eq!(map.extents().last(), Some(&StreamExtent {
+        logical: CLUSTER_SIZE as u64..PHOTO_SIZE as u64,
+        source: ExtentSource::Missing,
+    }));
+
+    let scratch = ScratchDir::new();
+    let summary = recover_items(
+        &reader, &[photo], scratch.path(), false, &AtomicBool::new(false), |_| {},
+    ).unwrap();
+    assert_eq!(summary.recovered_files, 0);
+    assert_eq!(summary.total_bytes_written, 0);
+    assert_eq!(summary.failed_items.len(), 1);
+    assert!(summary.failed_items[0].1.contains("byte 4096 (4904 bytes)"));
+    assert!(!scratch.path().join(PHOTO_NAME).exists());
+}
+
+#[test]
+fn fr004_torn_record_is_not_trusted() {
+    let first_trailer = torn_record_image();
+    let mut second_trailer = baseline_image();
+    second_trailer[record_offset(NOTES_ID) + RECORD_SIZE - 2] ^= 1;
+    for image in [first_trailer, second_trailer] {
+        let scan = scan(&MemoryReader::new(&image));
+        assert_eq!(candidate(&scan, PHOTO_ID).name, PHOTO_NAME);
+        assert!(scan.deleted_items.iter().all(|item| item.id != NOTES_ID as u64));
+        assert_eq!(scan.rejected_records, 1);
+        let (id, reason) = scan.first_rejection.unwrap();
+        assert_eq!(id, NOTES_ID as u64);
+        assert!(reason.contains("update sequence mismatch"), "{reason}");
+    }
+}
+
+#[test]
+fn fr004_rejects_attribute_ranges_outside_the_record_or_value() {
+    let baseline = baseline_image();
+    let record = record_offset(NOTES_ID);
+    let data = data_attribute_offset(&baseline, NOTES_ID);
+    let data_len = u32::from_le_bytes(baseline[data + 4..data + 8].try_into().unwrap()) as usize;
+    let cases: &[(usize, &[u8], &str)] = &[
+        (record + 4, &[54, 0], "update sequence array"),
+        (record + 6, &[2, 0], "update sequence array"),
+        (record + 20, &[57, 0], "first attribute offset"),
+        (record + 24, &[56, 0, 0, 0], "FILE record bounds"),
+        (record + 56 + 16, &[66, 0, 0, 0], "Filename exceeds"),
+        (data + 4, &[16, 0, 0, 0], "Truncated resident attribute"),
+        (data + 8, &[2], "Invalid resident/nonresident attribute form"),
+        (data + 16, &[0xff; 4], "Resident value exceeds"),
+        (data + 20, &[16, 0], "Attribute payload starts outside"),
+        (data + data_len, &[0; 4], "Truncated attribute header"),
+    ];
+    for &(offset, value, expected) in cases {
+        let mut image = baseline.clone();
+        image[offset..offset + value.len()].copy_from_slice(value);
+        let scan = scan(&MemoryReader::new(&image));
+        assert_eq!(candidate(&scan, PHOTO_ID).name, PHOTO_NAME);
+        assert!(scan.deleted_items.iter().all(|item| item.id != NOTES_ID as u64));
+        let (id, reason) = scan.first_rejection.unwrap();
+        assert_eq!(id, NOTES_ID as u64);
+        assert!(reason.contains(expected), "{reason}");
+    }
+}
+
+#[test]
+fn fr004_rejects_malformed_mapping_pairs_and_vcn_coverage() {
+    use filerescue_core::ntfs::{parse_data_runs, read_from_runs};
+    use filerescue_core::DataRun;
+    let invalid_pairs: &[&[u8]] = &[
+        &[0x19, 1, 1, 0],
+        &[0x11, 0, 1, 0],
+        &[0x21, 1, 2],
+        &[0x11, 1, 30],
+    ];
+    for pairs in invalid_pairs {
+        assert!(parse_data_runs(pairs).is_err(), "{pairs:?}");
+    }
+    assert_eq!(
+        parse_data_runs(&[0x11, 1, 40, 0x01, 1, 0x11, 1, 0xf6, 0]).unwrap(),
+        [
+            DataRun { lcn: Some(40), cluster_count: 1 },
+            DataRun { lcn: None, cluster_count: 1 },
+            DataRun { lcn: Some(30), cluster_count: 1 },
+        ],
+    );
+
+    let baseline = baseline_image();
+    let data = data_attribute_offset(&baseline, PHOTO_ID);
+    let cases: &[(usize, &[u8], &str)] = &[
+        (data + 24, &[3], "Mapping pairs do not cover"),
+        (data + 32, &[56, 0], "Attribute payload starts outside"),
+        (data + 56, &[0xff; 8], "Inconsistent nonresident allocation"),
+        (data + 64, &[0x01, 1, 0], "without sparse or compression flags"),
+        (data + 64, &[0x11, 2, 30, 0x11, 1, 1, 0], "overlap on disk"),
+    ];
+    for &(offset, value, expected) in cases {
+        let mut image = baseline.clone();
+        image[offset..offset + value.len()].copy_from_slice(value);
+        let scan = scan(&MemoryReader::new(&image));
+        assert_eq!(candidate(&scan, NOTES_ID).name, NOTES_NAME);
+        assert!(scan.deleted_items.iter().all(|item| item.id != PHOTO_ID as u64));
+        let (id, reason) = scan.first_rejection.unwrap();
+        assert_eq!(id, PHOTO_ID as u64);
+        assert!(reason.contains(expected), "{reason}");
+    }
+
+    let reader = MemoryReader::new(&baseline);
+    let err = read_from_runs(&reader, CLUSTER_SIZE as u32, &[], 0, &mut [0xff; 2]).unwrap_err();
+    assert!(matches!(err, RescueError::MissingStreamRange { offset: 0, length: 2 }));
+}
+
+#[test]
+fn fr004_zeroes_only_sparse_and_uninitialized_bytes() {
+    let initialized = 2 * CLUSTER_SIZE + 10;
+    let image = sparse_photo_image(initialized);
+    let mut reader = MemoryReader::new(&image);
+    reader.unreadable = Some(PHOTO_SECOND_OFFSET + 10..PHOTO_SECOND_OFFSET + CLUSTER_SIZE);
+    let scan = scan(&reader);
+    let photo = candidate(&scan, PHOTO_ID);
+    let DataSource::NonResident(map) = &photo.data else { panic!("missing nonresident map") };
+    assert_eq!(map.allocated_size(), 2 * CLUSTER_SIZE as u64);
+    assert_eq!(map.initialized_size(), initialized as u64);
+    assert_eq!(map.logical_size(), PHOTO_SIZE as u64);
+    assert_eq!(
+        map.extents().iter().map(|extent| extent.source).collect::<Vec<_>>(),
+        [
+            ExtentSource::Mapped { disk_offset: PHOTO_FIRST_OFFSET as u64 },
+            ExtentSource::Sparse,
+            ExtentSource::Mapped { disk_offset: PHOTO_SECOND_OFFSET as u64 },
+            ExtentSource::Uninitialized,
+        ],
+    );
+
+    let scratch = ScratchDir::new();
+    let summary = recover_items(
+        &reader, &[photo], scratch.path(), false, &AtomicBool::new(false), |_| {},
+    ).unwrap();
+    assert_eq!(summary.recovered_files, 1);
+    assert_eq!(summary.total_bytes_written, PHOTO_SIZE as u64);
+    assert!(summary.failed_items.is_empty());
+    let payload = photo_payload();
+    let mut expected = vec![0; PHOTO_SIZE];
+    expected[..CLUSTER_SIZE].copy_from_slice(&payload[..CLUSTER_SIZE]);
+    expected[2 * CLUSTER_SIZE..initialized].copy_from_slice(&payload[CLUSTER_SIZE..CLUSTER_SIZE + 10]);
+    assert_eq!(fs::read(scratch.path().join(PHOTO_NAME)).unwrap(), expected);
+}
+
+#[test]
+fn fr004_refuses_unsupported_streams_before_creating_outputs() {
+    let baseline = baseline_image();
+    let data = data_attribute_offset(&baseline, NOTES_ID);
+    let filename = record_offset(25) + 56;
+    let cases: &[(usize, usize, &[u8], &str)] = &[
+        (NOTES_ID, data + 12, &[1, 0], "compressed"),
+        (NOTES_ID, data + 12, &[0, 0x40], "encrypted"),
+        (NOTES_ID, data, &[0xc0], "reparse"),
+        (NOTES_ID, data, &[0x20], "attribute list"),
+        (25, filename + 24 + 56, &[0, 4], "Reparse"),
+    ];
+    for &(id, offset, value, expected) in cases {
+        let mut image = baseline.clone();
+        image[offset..offset + value.len()].copy_from_slice(value);
+        assert_unsupported(&image, id, expected);
+    }
+
+    let mut compressed = sparse_photo_image(PHOTO_SIZE);
+    let compressed_data = data_attribute_offset(&compressed, PHOTO_ID);
+    compressed[compressed_data + 12..compressed_data + 14].copy_from_slice(&0x8001_u16.to_le_bytes());
+    compressed[compressed_data + 34] = 4;
+    assert_unsupported(&compressed, PHOTO_ID, "compressed");
+
+    let mut image = baseline.clone();
+    image[data + 9] = 1;
+    image[data + 10..data + 12].copy_from_slice(&24_u16.to_le_bytes());
+    image[data + 16..data + 20].copy_from_slice(&1_u32.to_le_bytes());
+    image[data + 20..data + 22].copy_from_slice(&32_u16.to_le_bytes());
+    image[data + 24..data + 26].copy_from_slice(&u16::from(b'x').to_le_bytes());
+    assert_unsupported(&image, NOTES_ID, "Only named");
+
+    // The same named attribute alongside valid unnamed data leaves the main stream intact.
+    let length = u32::from_le_bytes(image[data + 4..data + 8].try_into().unwrap()) as usize;
+    let mut with_named = baseline;
+    let named_start = data + length;
+    let end = named_start + length;
+    with_named[named_start..end].copy_from_slice(&image[data..named_start]);
+    with_named[named_start + 14..named_start + 16].copy_from_slice(&2_u16.to_le_bytes());
+    with_named[end..end + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+    let start = record_offset(NOTES_ID);
+    let used = (end + 4 - start).next_multiple_of(8) as u32;
+    with_named[start + 24..start + 28].copy_from_slice(&used.to_le_bytes());
+    let result = scan(&MemoryReader::new(&with_named));
+    assert!(matches!(&candidate(&result, NOTES_ID).data, DataSource::Resident(bytes) if bytes.as_slice() == NOTES));
+}
+
+fn assert_unsupported(image: &[u8], id: usize, reason: &str) {
+    let reader = MemoryReader::new(image);
+    let scan = scan(&reader);
+    let entry = candidate(&scan, id);
+    assert!(matches!(&entry.data, DataSource::Unsupported { .. }));
+    assert_eq!(entry.health, RecoveryHealth::Unknown);
+    let scratch = ScratchDir::new();
+    let summary = recover_items(
+        &reader, &[entry], scratch.path(), false, &AtomicBool::new(false), |_| {},
+    ).unwrap();
+    assert_eq!(summary.recovered_files + summary.recovered_dirs, 0);
+    assert_eq!(summary.failed_items.len(), 1);
+    assert!(summary.failed_items[0].1.contains(reason), "{:?}", summary.failed_items);
+    assert_eq!(fs::read_dir(scratch.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn fr004_reports_unreadable_logical_and_physical_ranges() {
+    let image = baseline_image();
+    let mut reader = MemoryReader::new(&image);
+    reader.unreadable = Some(PHOTO_SECOND_OFFSET..PHOTO_SECOND_OFFSET + SECTOR_SIZE);
+    let scan = scan(&reader);
+    let scratch = ScratchDir::new();
+    let summary = recover_items(
+        &reader, &[candidate(&scan, PHOTO_ID)], scratch.path(), false,
+        &AtomicBool::new(false), |_| {},
+    ).unwrap();
+    assert_eq!(summary.recovered_files, 0);
+    assert_eq!(summary.failed_items.len(), 1);
+    let message = &summary.failed_items[0].1;
+    assert!(message.contains("Unreadable stream data at byte 4096 (4904 bytes)"), "{message}");
+    assert!(message.contains(&format!("Source read at byte {PHOTO_SECOND_OFFSET}")), "{message}");
+    assert!(message.contains("injected unreadable fixture range"), "{message}");
+}
+
+#[test]
+fn fr004_preserves_declared_empty_streams() {
+    let mut image = baseline_image();
+    let data = data_attribute_offset(&image, NOTES_ID);
+    image[data + 16..data + 20].fill(0);
+    let reader = MemoryReader::new(&image);
+    let scan = scan(&reader);
+    let notes = candidate(&scan, NOTES_ID);
+    assert!(matches!(&notes.data, DataSource::Resident(bytes) if bytes.is_empty()));
+    let scratch = ScratchDir::new();
+    let summary = recover_items(
+        &reader, &[notes], scratch.path(), false, &AtomicBool::new(false), |_| {},
+    ).unwrap();
+    assert_eq!(summary.recovered_files, 1);
+    assert_eq!(fs::metadata(scratch.path().join(NOTES_NAME)).unwrap().len(), 0);
+}
+
+// These tests specify the safe behavior for later roadmap items.
 #[test]
 #[ignore = "FR-005: suffix exhaustion falls back to the occupied output name"]
 fn pending_collision_limit_preserves_existing_output() {
