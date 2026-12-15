@@ -40,6 +40,10 @@ Find deleted files, inspect the clues NTFS still holds, and recover the items yo
 
 Recovery uses the same open source as the scan. If an image is replaced at its original path or a drive letter is reassigned, restore the scanned source or scan again. A live volume can still change between scanning and recovery.
 
+For live recovery, FileRescue checks the actual output volume and asks for approval when it matches the scanned volume. The approval applies to the reviewed destination and checked items. Another partition of the same physical drive can still be risky. An offline image can be recovered to its host volume.
+
+Use a local output folder reached through ordinary directories. FileRescue rejects junctions, mounted folders and other reparse points in the selected path. To use a volume mounted in a folder, choose its drive letter or volume GUID path. Recovery checks available space in advance and chooses alternate names for occupied paths. If another program takes a planned name during recovery, FileRescue reports a failure for that output and preserves the existing item.
+
 FileRescue checks NTFS geometry against the source before scanning. A volume image must include the declared NTFS byte range. On a live volume, Windows must report a volume length and logical sector geometry. Source read errors include the affected byte offset and length.
 
 The scanner skips torn NTFS records and records with invalid attributes. Recovery refuses files with missing initialized bytes. Declared sparse and uninitialized ranges recover as zeros. Compressed and encrypted streams, reparse points, offline files, and files requiring attribute-list assembly are unsupported. Recovery exports the ordinary unnamed stream when present. Alternate streams are omitted.
@@ -56,7 +60,7 @@ The scanner skips torn NTFS records and records with invalid attributes. Recover
 <details>
 <summary>How the health labels and destination warning work</summary>
 
-**Good**, **Partial**, **Overwritten**, and **Unknown** summarize the scanner's estimate from available cluster allocation data. The preview's storage warning uses a seek-penalty probe, and the destination warning compares drive letters. For the limits of those checks and the planned improvements, see the [audit](AUDIT.md#ntfs-parser-and-detection) and [engine roadmap](ROADMAP.md#functional-release-a--020--trustworthy-recovery).
+**Good**, **Partial**, **Overwritten**, and **Unknown** summarize the scanner's estimate from available cluster allocation data. The preview's storage warning uses a seek-penalty probe. For its limits and planned improvements, see the [audit](AUDIT.md#ntfs-parser-and-detection) and [engine roadmap](ROADMAP.md#functional-release-a--020--trustworthy-recovery).
 
 </details>
 

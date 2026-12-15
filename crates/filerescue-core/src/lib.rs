@@ -3,6 +3,7 @@
 //! This crate handles raw Windows volume access, NTFS parsing,
 //! deleted file discovery, and safe cluster recovery.
 
+mod destination;
 pub mod io;
 pub mod ntfs;
 pub mod recovery;
@@ -16,7 +17,7 @@ pub use ntfs::{
 pub use recovery::{
     is_same_drive, recover_items, validate_output_dir, RecoveryProgress, RecoverySummary,
 };
-pub use session::{ScanSession, ScanSource};
+pub use session::{ScanSession, ScanSource, SessionRecoveryPlan};
 
 use thiserror::Error;
 

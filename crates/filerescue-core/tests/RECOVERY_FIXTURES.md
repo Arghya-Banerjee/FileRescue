@@ -35,7 +35,7 @@ Run these commands in PowerShell at the repository root on the Windows build mac
 cargo test --workspace --locked
 ```
 
-With FR-004 applied, the `ntfs_recovery_tests` suite should report **19 passed, 0 failed, 5 ignored**. The ignored cases are the three known defects below and two optional hardware tests.
+With FR-005 applied, the `ntfs_recovery_tests` suite should report **25 passed, 0 failed, 4 ignored**. The ignored cases are the two known defects below and two optional hardware tests.
 
 To see the quick-scan counts printed by the baseline test:
 
@@ -51,15 +51,14 @@ Expect `0.1.0 quick-scan baseline: 32 records visited, 6 candidates`. This basel
 cargo test --locked -p filerescue-core --test ntfs_recovery_tests pending_ -- --ignored --test-threads=1
 ```
 
-With FR-004 applied, this opt-in command is expected to report **three failed tests** and exit nonzero. It enables only the three remaining known defects. Confirm each failure reaches its expected assertion. A build error or a fixture setup error is a separate problem to resolve before committing.
+With FR-005 applied, this opt-in command is expected to report **two failed tests** and exit nonzero. It enables only the two remaining known defects. Confirm each failure reaches its expected assertion. A build error or a fixture setup error is a separate problem to resolve before committing.
 
 | Regression | Expected baseline failure | Intended fix |
 | --- | --- | --- |
-| `pending_collision_limit_preserves_existing_output` | With the original name and all 9,999 numbered alternatives occupied, recovery truncates the original scratch file. This case creates 10,000 small files and may take longer. | FR-005 |
 | `pending_interrupted_export_keeps_final_path_absent` | An injected source read error at the second 1 MiB write leaves the first 1 MiB visible under the final filename. | FR-006 |
 | `pending_cancel_during_only_file_stops_before_publish` | After the first successful read requests cancellation, the writer completes the only file and the summary omits cancellation. | FR-007 |
 
-The image replacement, short-mapping and torn-record regressions run in the normal suite. See the FR-002 and FR-004 checks below.
+The image replacement, short-mapping, torn-record and collision exhaustion regressions run in the normal suite. The collision exhaustion case creates 10,000 small files. See the FR-002 and FR-004 checks below.
 
 The interrupted-output case injects an unreadable source range after a successful output chunk. Destination write faults such as disk-full still need dedicated coverage during FR-006. Replace the ignore marker on each pending test when its fix passes on Windows.
 
@@ -155,3 +154,47 @@ The focused tests exercise torn trailers, malformed attribute headers and sizes,
 The record fixup stride is 512 bytes and the stream sizes and mapping pairs come from the attribute header. [NTFS record layout](https://kernel.googlesource.com/pub/scm/linux/kernel/git/torvalds/linux/%2B/865730eec5435ce40a5dc3c615077d04c8f95098/fs/ntfs/layout.h) · [NTFS attribute header](https://learn.microsoft.com/en-us/windows/win32/devnotes/attribute-record-header)
 
 These tests use generated images and scratch directories, so they run without elevation or a disposable NTFS volume. Record actual Windows test and build results in the FR-004 roadmap entry. Keep the FR-003 live-volume matrix pending until it has been run.
+
+## Before committing FR-005
+
+Use Windows x64, stable Rust for MSVC and the Visual Studio C++ build tools. Run from the repository root in PowerShell 7 on a machine with a local NTFS temp directory reached through ordinary directories.
+
+```powershell
+if (Test-Path -LiteralPath .\check-files.bat) { .\check-files.bat }
+git diff --check
+git diff --cached --check
+cargo test --workspace --locked --target-dir target\fr005
+cargo build --locked -p filerescue-ui --target-dir target\fr005
+cargo build --locked -p filerescue-ui --features require-admin --target-dir target\fr005-admin
+```
+
+The integration suite should report 25 passed and 4 ignored. The FR-005 fixtures exercise direct and GUID-alias same-volume rejection, reserved names, file and folder collisions, exclusive creation after a late collision, collision exhaustion, junctions, and a read-only plan whose selection and names remain fixed. A core unit test checks that a batch larger than the available space is rejected. The optional live-volume tests and two pending recovery regressions remain ignored.
+
+For the desktop smoke test, use two disposable mounted NTFS volumes. Substitute their drive letters for R and S below. Use an elevated PowerShell session and an unused alias letter T.
+
+```powershell
+$bytes = [Text.Encoding]::ASCII.GetBytes('FileRescue FR-005 smoke')
+[IO.File]::WriteAllBytes('R:\fr005-smoke.txt', $bytes)
+Remove-Item -LiteralPath 'R:\fr005-smoke.txt'
+New-Item -ItemType Directory -Path 'R:\fr005-output', 'S:\fr005-output', 'S:\fr005-mount'
+subst.exe T: R:\
+$sourceGuid = (mountvol.exe R:\ /L | Out-String).Trim()
+mountvol.exe S:\fr005-mount $sourceGuid
+New-Item -ItemType Junction -Path 'S:\fr005-junction' -Target 'R:\fr005-output'
+.\target\fr005-admin\debug\filerescue-ui.exe
+```
+
+1. Scan R in the app and check the deleted smoke file. Choose S:\fr005-output and recover. Compare the bytes with the original using the command below.
+2. Choose R:\fr005-output and start recovery. Cancel the same-volume dialog and check that the folder is empty. Repeat with T:\fr005-output. Expect the same warning and no writes after cancellation.
+3. Choose S:\fr005-junction, then S:\fr005-mount, as output in separate attempts. Each attempt should reject the destination. Verify that R:\fr005-output is still empty.
+4. Choose R:\fr005-output again and start recovery. Confirm that the modal shows the intended destination and blocks changes to the underlying controls. Choose **Recover Anyway** and check that only the planned file was written to R:\fr005-output.
+5. Close the app, remove the mounted-folder mapping and release the alias.
+
+```powershell
+[Convert]::ToHexString([IO.File]::ReadAllBytes('S:\fr005-output\fr005-smoke.txt')) -eq [Convert]::ToHexString($bytes)
+Get-ChildItem -LiteralPath 'R:\fr005-output'
+mountvol.exe S:\fr005-mount /D
+subst.exe T: /D
+```
+
+Run the byte comparison in PowerShell 7 after step 1 and the directory listing after steps 2 through 4. When checking the expected file at the destination root, clear **Preserve original folder structure** before starting the job. Record the commands, Windows version and observed results in the FR-005 roadmap entry.
